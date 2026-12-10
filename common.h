@@ -4,12 +4,18 @@
 ** determined by the presence of the macro QSIMPLE defined in qfind-s.c.
 */
 
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE   /* MAP_ANONYMOUS / madvise under -std=c11 */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
 #include <time.h>
 #include <stdatomic.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 #ifdef _OPENMP
    #include <omp.h>
@@ -131,7 +137,7 @@ uint32_t deepQHead, deepQTail, oldDeepQHead;
 #ifndef NOCACHE
 long long cachesize;
 typedef struct {
-   uint16_t *p1, *p2, *p3;
+   const uint16_t *p1, *p2, *p3;
    int abn, r;
 } cacheentry;
 
@@ -488,6 +494,45 @@ void sortRows(uint16_t *theRow, uint32_t totalRows) {
       theRow[j+1] = t;
    }
 }
+/* number of 16-bit words needed to store one bit for each possible row */
+#define MASKWORDS ((((1<<width) + 63) >> 6) << 2)
+#define PREWORDS (MASKWORDS >> 2)
+#define HEADERWORDS (MASKWORDS + PREWORDS)
+#define LISTCAP ((1<<width) + 8)
+#define BITSET(m, r) (((m)[(r) >> 4] >> ((r) & 15)) & 1)
+
+#if defined(_MSC_VER)
+    #include <intrin.h>
+    #define popCount64(x) ((int)__popcnt64(x))
+#elif defined(__GNUC__) || defined(__clang__)
+    #define popCount64(x) __builtin_popcountll(x)
+#else
+    #error "Unsupported compiler: This program requires MSVC, GCC, or Clang-based engines."
+#endif
+
+/* Returns the index (among the non-empty buckets) of the bucket corresponding */
+/* to row r in subtable t (assumes little-endian byte order). */
+static inline int tabRank(const uint16_t *t, int r) {
+   uint64_t chunk;
+   memcpy(&chunk, t + ((r >> 6) << 2), sizeof chunk);
+   return t[MASKWORDS + (r >> 6)] + popCount64(chunk & ((1ULL << (r & 63)) - 1));
+}
+
+/* Given subtable t and row r, set *start to be the index in t of the */
+/* bucket corresponding to r, and return the length of the bucket.    */
+static inline int tabFind(const uint16_t *t, int r, int *start) {
+   if (!BITSET(t, r)) {
+      *start = 0;
+      return 0;
+   }
+   const uint16_t *bucketIndices = t + HEADERWORDS + 2;
+   int rowIndex = tabRank(t, r);
+   *start = bucketIndices[rowIndex];
+   return bucketIndices[rowIndex + 1] - bucketIndices[rowIndex];
+}
+
+/* total size in words of a stored table */
+static inline int tableWords(const uint16_t *t) { return t[HEADERWORDS]; }
 
 uint16_t *makeRow(int row1, int row2);
 
@@ -511,22 +556,27 @@ uint16_t *getoffset2(int row1, int row2) {
 **    XXXX                                                         **
 **                                                                 **
 \* as well as the number (n) of such rows.                         */
-void getoffsetcount(int row1, int row2, int row3, uint16_t** p, int *n) {
-   uint16_t *theRow = getoffset2(row1, row2);
-   *p = theRow + theRow[row3];
-   *n = theRow[row3+1] - theRow[row3];
+void getoffsetcount(int row1, int row2, int row3, const uint16_t** p, int *n) {
+   int start;
+   uint16_t *subTable = getoffset2(row1, row2);
+   *n = tabFind(subTable, row3, &start);
+   *p = subTable + start;
 }
 
 /* Like getoffsetcount(), but only gives the number of rows.  Currently unused. */
 int getcount(int row1, int row2, int row3) {
-   uint16_t *theRow = getoffset2(row1, row2);
-   return theRow[row3+1] - theRow[row3];
+   int start;
+   return tabFind(getoffset2(row1, row2), row3, &start);
 }
 
 uint8_t *causesBirth;
 row *flip;
 int *gWorkConcat;       /* gWorkConcat to be parceled out between threads */
 int *rowHash;
+size_t rowHashCap = 0;
+size_t rowHashCount = 0;
+uint16_t *tableBuf;    /* per-thread scratch for building one subtable before it is stored */
+
 uint16_t *valorder;
 void genStatCounts(void);
 
@@ -547,19 +597,18 @@ void makeTables(void) {
    makeFlip();
    causesBirth = (uint8_t*)calloc(1LL<<width, sizeof(*causesBirth));
    gInd3 = (_Atomic(uint16_t*) *)calloc(1LL<<(width*2), sizeof(*gInd3));
-   rowHash = (int *)calloc(2LL<<(width*2), sizeof(*rowHash));
-   for (long long i=0; i<1LL<<(2*width); i++)
-      atomic_init(&gInd3[i], NULL);
-   for (long long i=0; i<2LL<<(2*width); i++)
-      rowHash[i] = -1;
+   rowHashCap = 1024;
+   rowHash = (int *)calloc(rowHashCap, sizeof(*rowHash));
+   rowHashCount = 0;
    gcount = (uint32_t *)calloc(1LL << width, sizeof(*gcount));
-   memusage += (sizeof(*gInd3)+2*sizeof(int)) << (width*2);
+   memusage += (sizeof(*gInd3) << (width*2)) + rowHashCap * sizeof(*rowHash);
    
    for (uint32_t j = 0; j < 1LLU << width; ++j)
       causesBirth[j] = (evolveRow(j,0,0) ? 1 : 0);
    for (uint32_t j = 0; j < 1LLU << width; ++j)
       gcount[j] = 0;
-   gWorkConcat = (int *)calloc((3LL*params[P_NUMTHREADS])<<width, sizeof(int));
+   gWorkConcat = (int *)calloc((4LL*params[P_NUMTHREADS])<<width, sizeof(int));
+   tableBuf = (uint16_t *)calloc((long long)params[P_NUMTHREADS] * ((2LL<<width) + MASKWORDS + PREWORDS + 8), sizeof(uint16_t));
    if (params[P_REORDER] == 1)
       genStatCounts();
    if (params[P_REORDER] == 2)   /* this option currently cannot be set at runtime */
@@ -578,17 +627,40 @@ void makeTables(void) {
 uint16_t *bbuf;
 long long int bbuf_left = 0;
 
-/* reduce fragmentation by allocating chunks larger */
-/* than needed and parceling out the small pieces.  */
+/* reduce fragmentation by allocating chunks larger than needed and parceling  */
+/* out the small pieces.  Chunks are large (at least 8 MB) and, on Linux, 2 MB */
+/* aligned with transparent huge pages requested: table construction otherwise */
+/* spends a large share of its time in page faults (one per 4 KB of table) and */
+/* CPU cache throttling due to data TLB load misses.                           */
+#define BCHUNK_MIN_WORDS ((long long)((8LL<<20) / sizeof(uint16_t)))
 uint16_t *bmalloc(int siz) {
    if (siz + (1<<width) > bbuf_left) {
-      bbuf_left = (1LL << (2 * width)) + (1LL<<width);
+      long long need = (1LL << (2 * width)) + (1LL<<width) + MASKWORDS + PREWORDS + 8;
+      bbuf_left = need < BCHUNK_MIN_WORDS ? BCHUNK_MIN_WORDS : need;
       memusage += 2*bbuf_left;
       if (params[P_MEMLIMIT] >= 0 && memusage > memlimit) {
          printf("Aborting due to excessive memory usage\n");
          exit(1);
       }
+#ifdef __linux__
+      {
+         const size_t HUGE = (size_t)2 << 20;
+         size_t bytes = ((size_t)bbuf_left * sizeof(uint16_t) + HUGE - 1) & ~(HUGE - 1);
+         bbuf_left = (long long)(bytes / sizeof(uint16_t));
+         void *raw = mmap(NULL, bytes + HUGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+         if (raw == MAP_FAILED) {
+            bbuf = (uint16_t *)calloc((size_t) bbuf_left, sizeof(uint16_t));
+         } else {
+            uintptr_t al = ((uintptr_t)raw + HUGE - 1) & ~(uintptr_t)(HUGE - 1);
+            bbuf = (uint16_t *)al;
+            #ifdef MADV_HUGEPAGE
+            madvise(bbuf, bytes, MADV_HUGEPAGE);
+            #endif
+         }
+      }
+#else
       bbuf = (uint16_t *)calloc((size_t) bbuf_left, sizeof(uint16_t));
+#endif
    }
    uint16_t *r = bbuf;
    bbuf += siz;
@@ -596,26 +668,69 @@ uint16_t *bmalloc(int siz) {
    return r;
 }
 
-void unbmalloc(int siz) {
-   bbuf -= siz;
-   bbuf_left += siz;
+/* hashRow() is used to identify if we've already built an identical */
+/* part of the lookup table.  Four independent 64-bit lanes keep the */
+/* multiplier busy for a small speed up while building the table.    */
+static inline uint32_t hashRow(const uint16_t *theRow, int siz) {
+   const unsigned char *p = (const unsigned char *)theRow;
+   size_t n = (size_t)siz * sizeof(uint16_t);
+   /* Initial constants are derived from the hex digits of pi and the    */
+   /* golden ratio and have no special properties for this type of hash. */
+   const uint64_t K = 0x9E3779B97F4A7C15ULL;
+   uint64_t h0 = 0x243F6A8885A308D3ULL ^ n, h1 = 0x13198A2E03707344ULL, h2 = 0xA4093822299F31D0ULL, h3 = 0x082EFA98EC4E6C89ULL;
+   size_t i = 0;
+   for (; i + 32 <= n; i += 32) {
+      uint64_t v0, v1, v2, v3;
+      memcpy(&v0, p + i, 8); memcpy(&v1, p + i + 8, 8);
+      memcpy(&v2, p + i + 16, 8); memcpy(&v3, p + i + 24, 8);
+      h0 = (h0 ^ v0) * K; h0 ^= h0 >> 29;
+      h1 = (h1 ^ v1) * K; h1 ^= h1 >> 29;
+      h2 = (h2 ^ v2) * K; h2 ^= h2 >> 29;
+      h3 = (h3 ^ v3) * K; h3 ^= h3 >> 29;
+   }
+   for (; i < n; i += 8) {
+      uint64_t v = 0;
+      memcpy(&v, p + i, (n - i) < 8 ? (n - i) : 8);
+      h0 = (h0 ^ v) * K; h0 ^= h0 >> 29;
+   }
+   uint64_t h = (h0 ^ (h1 * 3) ^ (h2 * 5) ^ (h3 * 7)) * K;
+   h ^= h >> 32;
+   return (uint32_t)h;
 }
 
-/* hashRow() is used to identify if we've already */
-/* built an identical part of the lookup table.   */
-unsigned int hashRow(uint16_t *theRow, int siz) {
-   unsigned int h = 0;
-   for (int i=0; i<siz; i++)
-      h = h * 3 + theRow[i];
-   return h;
+/* Called with the updateTable lock held: double rowHash and reinsert every */
+/* representative table.                                                    */
+static void growRowHash(void) {
+   size_t newCap = rowHashCap * 2;
+   int *newHTable = (int *)calloc(newCap, sizeof(*newHTable));
+   for (size_t i = 0; i < rowHashCap; i++) {
+      int v = rowHash[i];
+      if (!v) continue;
+      const uint16_t *t = gInd3[v - 1];
+      size_t h = hashRow(t, tableWords(t)) & (newCap - 1);
+      while (newHTable[h]) h = (h + 1) & (newCap - 1);
+      newHTable[h] = v;
+   }
+   free(rowHash);
+   memusage += (long long)(newCap - rowHashCap) * sizeof(*newHTable);
+   rowHash = newHTable;
+   rowHashCap = newCap;
 }
 
 uint16_t *makeRow(int row1, int row2) {
+   const int N = 1 << width;
+   const int maskWords = MASKWORDS;
+   const int preWords = PREWORDS;
+   const int threadID = omp_get_thread_num();
+   /* Per-thread scratch: gWork = row4 list, gWork2 = matching row3 list,       */
+   /* cnt = per-row4 counts (later running write positions), gWork4 = partial   */
+   /* evolution tables.                                                         */
+   int *gWork  = gWorkConcat + ((4LL * threadID) << width);
+   int *gWork2 = gWork + N;
+   int *cnt    = gWork2 + N;
+   int *gWork4 = cnt + N;
+   uint16_t *scratchTable = tableBuf + (long long)threadID * ((2LL<<width) + maskWords + preWords + 8);
    int good = 0;
-   /* Set up gWork for this particular thread */
-   int *gWork = gWorkConcat + ((3LL * omp_get_thread_num()) << width);
-   int *gWork2 = gWork + (1 << width);
-   int *gWork3 = gWork2 + (1 << width);
    
    /* For each row3, find all row4 such that   *\
    **                                          **
@@ -623,77 +738,113 @@ uint16_t *makeRow(int row1, int row2) {
    **      row2 ----------------> row4         **
    **      row3                                **
    **                                          **
-   ** list of row4s is stored in gwork and     **
-   \* corresponding row3s are stored in gwork2 */
+   ** list of row4s is stored in gWork and     **
+   \* corresponding row3s are stored in gWork2 */
+   memset(cnt, 0, (size_t)N * sizeof(int));
    if (width < 4) {
-      for (int row3=0; row3<1<<width; row3++)
-         gWork3[row3] = evolveRow(row1, row2, row3);
+      for (int row3=0; row3 < N; row3++)
+         gWork4[row3] = evolveRow(row1, row2, row3);
+      for (int row3i = 0; row3i < N; row3i++) {
+         int row3 = valorder[row3i];
+         int row4 = gWork4[row3];
+         if (row4 < 0)
+            continue;
+         gWork2[good] = row3;
+         gWork[good++] = row4;
+         cnt[row4]++;
+      }
    } else {
       int lowbitcount = (width >> 1) + 1;
       int hibitcount = ((width + 1) >> 1) + 1;
       int hishift = lowbitcount - 2;
       int lowcount = 1 << lowbitcount;
-      for (int row3=0; row3<1<<lowbitcount; row3++)
-         gWork2[row3] = evolveRowLow(row1, row2, row3, lowbitcount-1);
-      for (int row3=0; row3<1<<width; row3 += 1<<hishift)
-         gWork2[lowcount+(row3>>hishift)] =
-                        evolveRowHigh(row1, row2, row3, hibitcount-1);
-      for (int row3=0; row3<1<<width; row3++)
-         gWork3[row3] = gWork2[row3 & ((1<<lowbitcount) - 1)] |
-                        gWork2[lowcount+(row3 >> hishift)];
+      int *lowTable = gWork4;
+      int *hiTable = gWork4 + lowcount;
+      for (int row3=0; row3<lowcount; row3++)
+         lowTable[row3] = evolveRowLow(row1, row2, row3, lowbitcount-1);
+      for (int row3=0; row3<N; row3 += 1<<hishift)
+         hiTable[row3>>hishift] = evolveRowHigh(row1, row2, row3, hibitcount-1);
+      /* row4 = low part | high part; either part is -1 if the row is impossible */
+      const int lowMask = lowcount - 1;
+      for (int row3i = 0; row3i < N; row3i++) {
+         int row3 = valorder[row3i];
+         int row4 = lowTable[row3 & lowMask] | hiTable[row3 >> hishift];
+         if (row4 < 0)
+            continue;
+         gWork2[good] = row3;
+         gWork[good++] = row4;
+         cnt[row4]++;
+      }
    }
-   for (int row3i = 0; row3i < 1<<width; row3i++) {
-      int row3 = valorder[row3i];
-      int row4 = gWork3[row3];
-      if (row4 < 0)
-         continue;
-      gWork2[good] = row3;
-      gWork[good++] = row4;
+
+   /* Build the table in a private buffer (layout described at tabEntries()).    */
+   int numNonEmpty = 0;
+   for (int row4 = 0; row4 < N; row4++) numNonEmpty += (cnt[row4] != 0);
+   const int offBase = maskWords + preWords + 2;
+   const int dataBase = offBase + numNonEmpty + 1;
+   const int tableSize = dataBase + good;
+   int start = dataBase;
+   int bucketIndex = 0;
+   const int lim = MIN(N, 64);   /* avoid out-of-bounds read from cnt when width < 6 */
+   for (int j = 0; j < preWords; j++) {
+      uint64_t jMask = 0;
+      scratchTable[maskWords + j] = (uint16_t)bucketIndex;
+      for (int bit = 0; bit < lim; bit++) {
+         int c = cnt[(j << 6) + bit];
+         if (c) {
+            jMask |= 1ULL << bit;
+            scratchTable[offBase + bucketIndex++] = (uint16_t)start;
+            cnt[(j << 6) + bit] = start;        /* now the next write position */
+            start += c;
+         }
+      }
+      for (int q = 0; q < 4; q++)
+         scratchTable[(j << 2) + q] = (uint16_t)(jMask >> (16 * q));
    }
+   scratchTable[offBase + numNonEmpty] = (uint16_t)start;
+   scratchTable[maskWords + preWords] = (uint16_t)tableSize;
+   scratchTable[maskWords + preWords + 1] = (uint16_t)dataBase;
+   for (int i = 0; i < good; i++)
+      scratchTable[cnt[gWork[i]]++] = (uint16_t)gWork2[i];
    
-   /* bmalloc, unbmalloc, and all operations that read from or write to */
-   /* theRow, rowHash, and gInd3 must be included in a critical region. */
-   uint16_t *theRow;
+   const uint32_t h32 = hashRow(scratchTable, tableSize);
+
+   /* bmalloc, and all operations that read from or write to the stored tables, */
+   /* rowHash, and gInd3 must be included in a critical region.                 */
+   uint16_t *result;
    #pragma omp critical(updateTable)
    {
-      theRow = bmalloc((1+(1<<width)+good));
-      for (int row3=0; row3 < 1<<width; row3++)
-         theRow[row3] = 0;
-      theRow[0] = 1 + (1 << width);
-      for (int row3=0; row3 < good; row3++)
-         theRow[gWork[row3]]++;
-      theRow[1<<width] = 0;
-      for (int row3=0; row3 < (1<<width); row3++)
-         theRow[row3+1] += theRow[row3];
-      for (int row3=good-1; row3>=0; row3--) {
-         int row4 = gWork[row3];
-         theRow[--theRow[row4]] = (uint16_t)gWork2[row3];
-      }
-      unsigned int h = hashRow(theRow, 1+(1<<width)+good);
-      h &= (2 << (2 * width)) - 1;
-      while (1) {
-         if (rowHash[h] == -1) {
-            rowHash[h] = (row1 << width) + row2;
+      size_t h = h32 & (rowHashCap - 1);
+      for (;;) {
+         int v = rowHash[h];
+         if (v == 0) {
+            /* a new distinct table: store it and register it */
+            uint16_t *tableStart = bmalloc(tableSize);
+            memcpy(tableStart, scratchTable, (size_t)tableSize * sizeof(uint16_t));
+            result = tableStart;
+            rowHash[h] = (row1 << width) + row2 + 1;
+            if (++rowHashCount * 2 > rowHashCap) {
+               /* gInd3 must already point at it before it can be rehashed */
+               atomic_store_explicit(&gInd3[(row1<<width)+row2], result, memory_order_relaxed);
+               growRowHash();
+            }
             break;
          }
          /* Maybe two different row12s result in the exact same rows for the */
          /* lookup table. This prevents two different threads from trying to */
          /* build the same part of the lookup table.                         */
-         if (memcmp( theRow,
-                     atomic_load_explicit(&gInd3[rowHash[h]], memory_order_relaxed),
-                     2*(1+(1<<width)+good)
-                   ) == 0) {
-            theRow = gInd3[rowHash[h]];
-            unbmalloc(1+(1<<width)+good);
+         const uint16_t *other = atomic_load_explicit(&gInd3[v - 1], memory_order_relaxed);
+         if (tableWords(other) == tableSize &&
+             memcmp(scratchTable, other, (size_t)tableSize * sizeof(uint16_t)) == 0) {
+            result = (uint16_t *)other;
             break;
          }
-         h = (h + 1) & ((2 << (2 * width)) - 1);
+         h = (h + 1) & (rowHashCap - 1);
       }
-      
-      atomic_store_explicit(&gInd3[(row1<<width)+row2], theRow, memory_order_relaxed);
+      atomic_store_explicit(&gInd3[(row1<<width)+row2], result, memory_order_relaxed);
    }
    
-   return theRow;
+   return result;
 }
 
 /*   We calculate the stats using a 2 * 64 << width array.  We use a
@@ -1579,7 +1730,7 @@ void doCompact(void) {
 /* ================= */
 
 #ifndef NOCACHE
-int getCacheKey(uint16_t *p1, uint16_t *p2, uint16_t *p3, int abn) {
+int getCacheKey(const uint16_t *p1, const uint16_t *p2, const uint16_t *p3, int abn) {
 #ifndef QSIMPLE
    if (params[P_CACHEMEM] == 0) return 0;
 #endif
@@ -1612,7 +1763,7 @@ void setCacheKey(int h, int v) {
 /* ========================== */
 
 void process(node theNode);
-int depthFirst(node theNode, uint16_t howDeep, uint16_t **pInd, int *pRemain, row *pRows, _Atomic int *remainingItems, _Atomic int *forceExit, _Atomic int *passed);
+int depthFirst(node theNode, uint16_t howDeep, const uint16_t **pInd, int *pRemain, row *pRows, _Atomic int *remainingItems, _Atomic int *forceExit, _Atomic int *passed);
 
 static void deepen(void) {
    /* compute amount to deepen, apply reduction if too deep */
@@ -1646,11 +1797,11 @@ static void deepen(void) {
    /* go through queue, deepening each one */
    #pragma omp parallel
    {
-      uint16_t **pInd;
+      const uint16_t **pInd;
       int *pRemain;
       row *pRows;
       
-      pInd = (uint16_t**)calloc((deepeningAmount + 4 * params[P_PERIOD]), sizeof(*pInd));
+      pInd = (const uint16_t**)calloc((deepeningAmount + 4 * params[P_PERIOD]), sizeof(*pInd));
       pRemain = (int*)calloc((deepeningAmount + 4 * params[P_PERIOD]), sizeof(*pRemain));
       pRows = (row*)calloc((deepeningAmount + 4 * params[P_PERIOD]), sizeof(*pRows));
       if (!pInd || !pRemain || !pRows) {

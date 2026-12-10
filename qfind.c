@@ -138,7 +138,7 @@ int lookAhead(row *pRows, int a, int pPhase){
    /* indices: first digit represents vertical offset,      */
    /*          second digit represents generational offset  */
    int ri11, ri12, ri13, ri22, ri23;
-   uint16_t *riStart11, *riStart12, *riStart13, *riStart22, *riStart23;
+   const uint16_t *riStart11, *riStart12, *riStart13, *riStart22, *riStart23;
    int numRows11, numRows12, numRows13, numRows22, numRows23;
    int row11, row12, row13, row22, row23;
 #ifndef NOCACHE
@@ -211,10 +211,10 @@ int lookAhead(row *pRows, int a, int pPhase){
             
             for (ri23 = 0; ri23 < numRows23; ++ri23){
                row23 = riStart23[ri23];
-               uint16_t *p = getoffset2(row13, row23);
+               const uint16_t *p = getoffset2(row13, row23);
                for (ri22 = 0; ri22 < numRows22; ++ri22){
                   row22 = riStart22[ri22];
-                  if (p[row22+1] != p[row22]){
+                  if (BITSET(p, row22)) {
 #ifndef NOCACHE
                      setCacheKey(k, 1);
 #endif
@@ -364,7 +364,7 @@ void process(node theNode)
    int matchFlag = 1;
    node x = theNode;
    int pPhase = peekPhase(x);
-   row *riStart;
+   const row *riStart;
    row pRows[2*MAXPERIOD + 2];
    int currRow = 2*period + 1;
    for (i = currRow - 1; i >= 0; --i){
@@ -463,7 +463,7 @@ void process(node theNode)
    }
 }
 
-int reloadDepthFirst(uint16_t startRow, int pPhase, uint16_t howDeep, row *pRows, uint16_t **pIndGen, int *pRemainGen, row *pRowsGen){
+int reloadDepthFirst(uint16_t startRow, int pPhase, uint16_t howDeep, row *pRows, const uint16_t **pIndGen, int *pRemainGen, row *pRowsGen){
    uint16_t currRow = startRow;
    
    /* Return value if length of extension is greater than deepening amount */
@@ -492,7 +492,7 @@ int reloadDepthFirst(uint16_t startRow, int pPhase, uint16_t howDeep, row *pRows
    return 0;
 }
 
-int depthFirst(node theNode, uint16_t howDeep, uint16_t **pInd, int *pRemain, row *pRows, _Atomic int *remainingItems, _Atomic int *forceExit, _Atomic int *passed){
+int depthFirst(node theNode, uint16_t howDeep, const uint16_t **pInd, int *pRemain, row *pRows, _Atomic int *remainingItems, _Atomic int *forceExit, _Atomic int *passed){
    int pPhase = peekPhase(theNode);
    node x = theNode;
    uint32_t startRow = 2*PERIOD + 1;
