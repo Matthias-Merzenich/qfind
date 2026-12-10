@@ -421,6 +421,7 @@ void process(node theNode)
          }
          else if (!isVisited(theNode, riStart[firstRow])){
             enqueue(theNode, riStart[firstRow]);
+            if (aborting) return;
             deepRowIndices[deepQTail - 1] = deepIndex;
             if (currentDepth() > longest){
                if (params[P_LONGEST]) bufferPattern(qTail-1, NULL, 0, 0, 0);
@@ -453,6 +454,7 @@ void process(node theNode)
       pRows[currRow] = riStart[i];
       if (!isVisited(theNode, pRows[currRow]) && lookAhead(pRows, currRow, pPhase)){
          enqueue(theNode, pRows[currRow]);
+         if (aborting) return;
          if (currentDepth() > longest){
             if (params[P_LONGEST]) bufferPattern(qTail-1, NULL, 0, 0, 0);
             longest = currentDepth();

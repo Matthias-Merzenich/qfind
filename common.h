@@ -1348,23 +1348,24 @@ void qFull(void) {
    }
 }
 
-static inline void enqueue(node b, row r) {
-   node tempQTail = qTail;
+static inline void enqueueRaw(node b, row r) {
    node i = qTail++;
    if (i >= QSIZE) {
+      qTail = QSIZE;
       qFull();
       return;
    }
-   else if (FIRSTBASE(i)) {
+   if (FIRSTBASE(i)) {
       base[i>>BASEBITS] = b;
       rows[i] = r;
    } else {
       long o = b - base[i>>BASEBITS];
-      if (o < 0 || o >(long) MAXOFFSET) {   /* offset out of range */
+      if (o < 0 || o > (long) MAXOFFSET) {   /* offset out of range */
          while (!FIRSTBASE(i)) {
             rows[i] = (row) -1;
             i = qTail++;
             if (i >= QSIZE) {
+               qTail = QSIZE;
                qFull();
                return;
             }
@@ -1373,10 +1374,16 @@ static inline void enqueue(node b, row r) {
          rows[i] = r;
       } else rows[i] = (row)(o << width) + r;
    }
-   
-   /* update tail of parallel queue, but don't set value */
-   deepQTail += qTail - tempQTail;
-   deepRowIndices[deepQTail] = 0;
+}
+
+static inline void enqueue(node b, row r) {
+   node tempQTail = qTail;
+   enqueueRaw(b, r);
+   if (aborting == 2) return;
+   /* update tail of parallel queue and clear the new slot(s) */
+   uint32_t newTail = deepQTail + (qTail - tempQTail);
+   while (deepQTail < newTail)
+      deepRowIndices[deepQTail++] = 0;
 }
 
 static inline node dequeue(void) {
@@ -1649,7 +1656,7 @@ void doCompactPart2(void) {
          y++;
          while (EMPTY(y)) y++;
       }
-      enqueue(y,ROW(x));
+      enqueueRaw(y, ROW(x));
       //if (aborting) return;    /* why is this here? value of aborting is not changed by enqueue(). */
       if (qHead == x) qHead = qTail - 1;
       setVisited(qTail - 1);
@@ -1661,7 +1668,8 @@ void doCompactPart2(void) {
    for (i = QSIZE; i > 0; --i){
       if (deepRowIndices[i - 1]){
          deepRowIndices[j] = deepRowIndices[i - 1];
-         deepRowIndices[i - 1] = 0;
+         if (j != i - 1)
+            deepRowIndices[i - 1] = 0;
          --j;
       }
    }
