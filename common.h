@@ -16,6 +16,9 @@
 #ifdef __linux__
 #include <sys/mman.h>
 #endif
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 #ifdef _OPENMP
    #include <omp.h>
@@ -494,15 +497,70 @@ void sortRows(uint16_t *theRow, uint32_t totalRows) {
       theRow[j+1] = t;
    }
 }
+
+/* ============================================================================
+**  Compact sparse subtable layout (stored as an array of 16-bit words)
+** ============================================================================
+**
+** Each subtable t = gInd3[(row1 << width) + row2] maps every possible evolved
+** row r (0 <= r < 2^width) to the list of valid predecessor rows row3 such
+** that (row1, row2, row3) evolves into r.
+**
+** Previously, every subtable began with an array of (2^width + 1) start
+** offsets, one per row r, so most of the header was wasted on empty buckets.
+** Instead, each subtable stores offsets only for its `numNonEmpty` non-empty
+** buckets, preceded by a compact bitmask + prefix-sum index so any bucket r
+** can still be located in O(1) time:
+**
+**   Word index                               Contents
+**   ---------------------------------------  ----------------------------------
+**   [0 .. MASKWORDS - 1]                     Occupancy bitmask: bit r is 1 iff
+**                                            bucket r is non-empty.  Padded to
+**                                            PREWORDS 64-bit (4-word) chunks
+**                                            (minimum 1 chunk when width < 6).
+**
+**   [MASKWORDS .. HEADERWORDS - 1]           Prefix popcounts (PREWORDS words):
+**                                            entry j holds the count of non-empty
+**                                            buckets in chunks 0 .. j - 1
+**                                            (i.e. rows 0 .. 64*j - 1).
+**
+**   [HEADERWORDS]                            tableSize: total length of this
+**                                            subtable in 16-bit words.
+**
+**   [HEADERWORDS + 1]                        dataBase: word index where the
+**                                            bucket entry lists begin.
+**
+**   [HEADERWORDS + 2 .. dataBase - 1]        bucketIndices[0 .. numNonEmpty]:
+**                                            word offset in t where each
+**                                            non-empty bucket's list begins,
+**                                            with bucketIndices[numNonEmpty]
+**                                            = tableSize as an end sentinel.
+**
+**   [dataBase .. tableSize - 1]              Concatenated row3 lists for all
+**                                            non-empty buckets, in bucket order
+**                                            (entries ordered by valorder[]).
+**
+** Lookup for bucket r (tabFind):
+**   1. Test BITSET(t, r).  If 0, bucket r is empty (length 0).
+**   2. Otherwise, compute r's dense index among non-empty buckets (tabRank):
+**        rowIndex = prefixCount[r >> 6] + popcount64(chunk & ((1ULL << (r & 63)) - 1))
+**      where chunk is the 64-bit mask chunk at (r >> 6).
+**   3. The bucket starts at word offset bucketIndices[rowIndex] and has
+**      length bucketIndices[rowIndex + 1] - bucketIndices[rowIndex].
+**
+** Memory trade-off:
+**   Fixed header overhead drops from (2^width + 1) words to
+**   (5 * 2^width / 64 + 3) words plus 1 word per non-empty bucket, which
+**   typically cuts lookup table memory by ~40%.
+*/
+
 /* number of 16-bit words needed to store one bit for each possible row */
 #define MASKWORDS ((((1<<width) + 63) >> 6) << 2)
 #define PREWORDS (MASKWORDS >> 2)
 #define HEADERWORDS (MASKWORDS + PREWORDS)
-#define LISTCAP ((1<<width) + 8)
 #define BITSET(m, r) (((m)[(r) >> 4] >> ((r) & 15)) & 1)
 
 #if defined(_MSC_VER)
-    #include <intrin.h>
     #define popCount64(x) ((int)__popcnt64(x))
 #elif defined(__GNUC__) || defined(__clang__)
     #define popCount64(x) __builtin_popcountll(x)
@@ -529,6 +587,14 @@ static inline int tabFind(const uint16_t *t, int r, int *start) {
    int rowIndex = tabRank(t, r);
    *start = bucketIndices[rowIndex];
    return bucketIndices[rowIndex + 1] - bucketIndices[rowIndex];
+}
+
+/* Given subtable t and row r, return a pointer to bucket r's entries */
+/* and store the number of entries in *count.                         */
+static inline const uint16_t *getSubtableSlice(const uint16_t *subtable, int targetRow, int *count) {
+   int start;
+   *count = tabFind(subtable, targetRow, &start);
+   return subtable + start;
 }
 
 /* total size in words of a stored table */
@@ -575,7 +641,7 @@ int *gWorkConcat;       /* gWorkConcat to be parceled out between threads */
 int *rowHash;
 size_t rowHashCap = 0;
 size_t rowHashCount = 0;
-uint16_t *tableBuf;    /* per-thread scratch for building one subtable before it is stored */
+uint16_t *tableBuf;     /* per-thread scratch for building one subtable before it is stored */
 
 uint16_t *valorder;
 void genStatCounts(void);
@@ -777,7 +843,7 @@ uint16_t *makeRow(int row1, int row2) {
       }
    }
 
-   /* Build the table in a private buffer (layout described at tabEntries()).    */
+   /* Build the table in a private buffer. */
    int numNonEmpty = 0;
    for (int row4 = 0; row4 < N; row4++) numNonEmpty += (cnt[row4] != 0);
    const int offBase = maskWords + preWords + 2;
@@ -911,7 +977,7 @@ void resetHash(void) {
 int hashPhase = 0;
 
 static inline size_t hashFunction(node b, row r) {
-   uint16_t h = r;
+   uint32_t h = r;
    if (params[P_SYMMETRY] == SYM_ASYM) h += flip[r];
    int i;
    for (i = 0; i < nRowsInState; i++) {
@@ -1971,8 +2037,8 @@ void printHelp(void) {
    printf("\n");
    printf("Memory options:\n");
    printf("  -c, --cache-mem <number>      allocate N megabytes per thread for lookahead\n"
-          "                                cache (default: %d if speed is greater than c/5\n"
-          "                                and disabled otherwise)\n"
+          "                                cache (default: %d if speed is greater than\n"
+          "                                2c/5 and disabled otherwise)\n"
           "                                Use -c 0 to disable lookahead caching.\n",DEFAULT_CACHEMEM);
    printf("  -m, --mem-limit <number>      limits lookup table memory to N megabytes\n");
    printf("  -q, --queue-bits <number>     set BFS queue size to 2^N nodes (default: %d)\n", QBITS);
@@ -2378,13 +2444,13 @@ void checkParams(void) {
       fprintf(stderr, "Warning: searches for speeds exceeding c/2 may not work correctly.\n");
    }
 #ifdef NOCACHE
-   if (5 * params[P_OFFSET] > params[P_PERIOD] && params[P_PERIOD] > 0 && params[P_CACHEMEM] == 0){
-      fprintf(stderr, "Warning: Searches for speeds exceeding c/5 may be slower without caching.\n"
+   if (5 * params[P_OFFSET] > 2 * params[P_PERIOD] && params[P_PERIOD] > 0 && params[P_CACHEMEM] == 0){
+      fprintf(stderr, "Warning: Searches for speeds exceeding 2c/5 may be slower without caching.\n"
                       "         It is recommended that you increase the cache memory (-c).\n");
    }
 #else
-   if (5 * params[P_OFFSET] <= params[P_PERIOD] && params[P_OFFSET] > 0 && params[P_CACHEMEM] > 0){
-      fprintf(stderr, "Warning: Searches for speeds at or below c/5 may be slower with caching.\n"
+   if (5 * params[P_OFFSET] <= 2 * params[P_PERIOD] && params[P_OFFSET] > 0 && params[P_CACHEMEM] > 0){
+      fprintf(stderr, "Warning: Searches for speeds at or below 2c/5 may be slower with caching.\n"
                       "         It is recommended that you disable caching (-c 0).\n");
    }
 #endif
@@ -2533,8 +2599,6 @@ void loadState(void) {
          for (i = 0; i < j; ++i){
             deepRowIndices[deepQTail] = 1;
             ++deepQTail;
-            if (deepQTail == QSIZE)
-               loadFail();
          }
          continue;
       }
@@ -2543,6 +2607,8 @@ void loadState(void) {
       for (i = 1; i < j + 1 + 2; ++i){
          deepRows[theDeepIndex][i] = (row) loadUInt(fp);
       }
+      if (deepQTail >= QSIZE)
+         loadFail();
       deepRowIndices[deepQTail] = theDeepIndex;
       ++theDeepIndex;
       ++deepQTail;
@@ -2617,9 +2683,9 @@ void setDefaultParams(void) {
    params[P_HASHBITS] = HASHBITS;
    params[P_NUMTHREADS] = omp_get_num_procs() > 1 ? omp_get_num_procs() - 1 : 1;
    params[P_MINDEEP] = 3;
-   /* A negative value for params[P_CACHEMEM] means use that amount of  */
-   /* memory if speed > c/5 and turn off caching otherwise.  A positive */
-   /* value forces caching even if speed <= c/5.                        */
+   /* A negative value for params[P_CACHEMEM] means use that amount of   */
+   /* memory if speed > 2c/5 and turn off caching otherwise.  A positive */
+   /* value forces caching even if speed <= 2c/5.                        */
    params[P_CACHEMEM] = -1*DEFAULT_CACHEMEM;
    params[P_MEMLIMIT] = -1;   /* negative value means no limit */
    params[P_PRINTDEEP] = 1;
@@ -3056,7 +3122,7 @@ void parseOptions(int argc, char *argv[]) {
 
 void searchSetup(void) {
    if (params[P_CACHEMEM] < 0){
-      if (5 * params[P_OFFSET] > params[P_PERIOD]) params[P_CACHEMEM] *= -1;
+      if (5 * params[P_OFFSET] > 2 * params[P_PERIOD]) params[P_CACHEMEM] *= -1;
       else params[P_CACHEMEM] = 0;
    }
    

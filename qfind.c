@@ -18,8 +18,8 @@
 //#define OFFSET 2
 
 /*  Lookahead caching seems to speed up searches for spaceships with         */
-/*  velocities exceeding c/5 and slow down searches for spaceships with      */
-/*  velocities at or below c/5.  If you compile qfind with a predetermined   */
+/*  velocities exceeding 2c/5 and slow down searches for spaceships with     */
+/*  velocities at or below 2c/5.  If you compile qfind with a predetermined  */
 /*  velocity, lookahead caching will automatically be enabled or disabled    */
 /*  depending on your choice of PERIOD and OFFSET.  To override the          */
 /*  automatic choice, uncomment one of the following two lines.              */
@@ -69,17 +69,17 @@
    #endif
    
    #if defined (NOCACHE)
-      #if 5 * OFFSET > PERIOD && PERIOD > 0
-         #warning "Searches for speeds exceeding c/5 may be slower without caching. It is recommended that you recompile with NOCACHE undefined."
+      #if 5 * OFFSET > 2 * PERIOD && PERIOD > 0
+         #warning "Searches for speeds exceeding 2c/5 may be slower without caching. It is recommended that you recompile with NOCACHE undefined."
       #endif
    #elif defined (FORCECACHE)
-      #if 5 * OFFSET <= PERIOD && OFFSET > 0
-         #warning "Searches for speeds at or below c/5 may be slower with caching. It is recommended that you recompile with NOCACHE defined."
+      #if 5 * OFFSET <= 2 * PERIOD && OFFSET > 0
+         #warning "Searches for speeds at or below 2c/5 may be slower with caching. It is recommended that you recompile with NOCACHE defined."
       #endif
    #endif
    
    #ifndef FORCECACHE
-      #if 5 * OFFSET <= PERIOD
+      #if 5 * OFFSET <= 2 * PERIOD
          #define NOCACHE
       #endif
    #endif
@@ -95,6 +95,16 @@
 #endif
 
 #include "common.h"
+
+#ifdef QSIMPLE
+   #define PPHASE_ARG 0
+#else
+   #define PPHASE_ARG pPhase
+#endif
+
+#if !defined(QSIMPLE) || (defined(NOCACHE) && 3*OFFSET != PERIOD)
+   #define USE_LA_CONTEXT
+#endif
 
 #ifdef QSIMPLE
    #if PERIOD > MAXPERIOD
@@ -134,7 +144,9 @@ void makePhases(void){
 }
 #endif
 
-int lookAhead(row *pRows, int a, int pPhase){
+#if !defined(NOCACHE) || defined(LA_VERIFY) || !defined(QSIMPLE) || 3*OFFSET == PERIOD
+static int lookAheadOriginal(row *pRows, int a, int pPhase){
+   (void)pPhase;
    /* indices: first digit represents vertical offset,      */
    /*          second digit represents generational offset  */
    int ri11, ri12, ri13, ri22, ri23;
@@ -166,7 +178,7 @@ int lookAhead(row *pRows, int a, int pPhase){
       riStart13 = pRows + (a + PERIOD - TRIPLEOFF(pPhase));
       numRows13 = 1;
    #ifndef NOCACHE
-      k = getCacheKey(riStart11, riStart12, (uint16_t*)(gcount + riStart13[0]),
+      k = getCacheKey(riStart11, riStart12, (const uint16_t*)(gcount + riStart13[0]),
          (pRows[a-DOUBLEOFF(pPhase)] << width) + pRows[a-TRIPLEOFF(pPhase)]);
    #endif
    }
@@ -229,6 +241,291 @@ int lookAhead(row *pRows, int a, int pPhase){
    setCacheKey(k, 0);
 #endif
    return 0;
+}
+#endif
+
+#ifdef USE_LA_CONTEXT
+
+#if defined(__GNUC__) || defined(__clang__)
+   #define LIKELY(x)   __builtin_expect(!!(x), 1)
+   #define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+   #define LIKELY(x)   (x)
+   #define UNLIKELY(x) (x)
+#endif
+
+/* Let f = FWDOFF(pPhase), d = DOUBLEOFF(pPhase), and t = TRIPLEOFF(pPhase). */
+/* Looking back 1, 2, and 3 generations from candidate row pRows[a]:         */
+/*                                                                           */
+/*  Gen (g - 3)                 Gen (g - 2)                 Gen (g - 1)                 Gen g    */
+/*  -----------                 -----------                 -----------                 -----    */
+/*  pRows[a - PERIOD - t] (c1)  pRows[a - PERIOD - d] (b1)  pRows[a - PERIOD - f] (a1)           */
+/*  pRows[a - t] (c2)     ----> pRows[a - d] (b2)     ----> pRows[a - f] (a2)     ----> pRows[a] */
+/*  row13 (in rows13)           row12 (in rows12)           row11 (in S11)                       */
+/*  row23 (in S23)              row22 (in S22)                                                   */
+/*                                                                            */
+/* Note: when t >= PERIOD, row13 is already known at pRows[a + PERIOD - t];   */
+/* Stage 0 saves it in singleRow13 and sets isSingleRow13 = 1 (c1 is unused). */
+typedef struct {
+   const uint16_t *subtable11; /* subtable(a1, a2); [cand] bucket lists S11 */
+   const uint16_t *rows12;     /* S12: direct pointer into subtable(b1, b2) */
+   const uint16_t *rows13;     /* S13: subtable(c1, c2) pointer, or &singleRow13 */
+   uint16_t **subtables22;     /* cached subtable(b2, row12) per row12 in rows12 (NULL = unset) */
+   uint16_t **subtables23;     /* cached subtable(c2, row13) per row13 in rows13 (NULL = unset) */
+   int numRows12, numRows13;
+   int capacity12, capacity13; /* allocated lengths of subtables22 and subtables23 */
+   row a2, b1, b2, c1, c2;     /* parent rows used for Stage 1 / inner-loop lookups */
+   row singleRow13;            /* backing value for rows13 when isSingleRow13 is true */
+   _Bool isSingleRow13;        /* true when t >= PERIOD (row13 is known without lookup) */
+   _Bool isStage0Built;        /* stage 0: subtable11 and parent rows are populated */
+   _Bool isStage1Built;        /* stage 1: rows12, rows13, and subtable caches are ready */
+} LAContext;
+
+/* Each thread keeps a flat array of LAContext structs aligned 1-to-1 with  */
+/* pRows[a].  Contexts are allocated on demand and reused across calls;     */
+/* invalidating a context only clears its built flags so its inner subtable */
+/* pointer arrays (subtables22, subtables23) can be reused without realloc. */
+static _Thread_local LAContext *laContextList = NULL;
+static _Thread_local int laContextCapacity = 0;
+
+static void growLAContextList(int requiredIndex) {
+   int newCapacity = laContextCapacity ? laContextCapacity : 64;
+   while (newCapacity <= requiredIndex)
+      newCapacity *= 2;
+   LAContext *newList = (LAContext *)realloc(
+      laContextList, (size_t)newCapacity * sizeof(*newList));
+   if (!newList) {
+      fprintf(stderr, "Error: out of memory allocating lookahead contexts\n");
+      exit(1);
+   }
+   memset(newList + laContextCapacity, 0,
+          (size_t)(newCapacity - laContextCapacity) * sizeof(*newList));
+   laContextList = newList;
+   laContextCapacity = newCapacity;
+}
+
+static inline LAContext *getLAContext(int rowIndex) {
+   if (UNLIKELY(rowIndex >= laContextCapacity))
+      growLAContextList(rowIndex);
+   return &laContextList[rowIndex];
+}
+
+/* Mark the cached context for one pRows index (or all indices) as stale. */
+/* Inner arrays (subtables22, subtables23) stay allocated for reuse.      */
+static inline void invalidateLAContext(int rowIndex) {
+   LAContext *context = getLAContext(rowIndex);
+   context->isStage0Built = 0;
+   context->isStage1Built = 0;
+}
+
+static inline void invalidateAllLAContexts(void) {
+   for (int i = 0; i < laContextCapacity; ++i) {
+      laContextList[i].isStage0Built = 0;
+      laContextList[i].isStage1Built = 0;
+   }
+}
+
+/* Stage 0: cache the candidate-independent parent rows and subtable11.  */
+/* Called once per parent node on the first candidate tested at index a. */
+static void initLAContextStage0(LAContext *context, const row *pRows, int a, int pPhase) {
+   (void)pPhase;
+   const row a1 = pRows[a - PERIOD - FWDOFF(pPhase)];
+
+   context->a2 = pRows[a - FWDOFF(pPhase)];
+   context->b1 = pRows[a - PERIOD - DOUBLEOFF(pPhase)];
+   context->b2 = pRows[a - DOUBLEOFF(pPhase)];
+   context->c2 = pRows[a - TRIPLEOFF(pPhase)];
+   context->isSingleRow13 = (TRIPLEOFF(pPhase) >= PERIOD);
+   if (context->isSingleRow13) {
+      context->singleRow13 = pRows[a + PERIOD - TRIPLEOFF(pPhase)];
+   }
+   else {
+      context->c1 = pRows[a - PERIOD - TRIPLEOFF(pPhase)];
+   }
+   context->subtable11 = getoffset2(a1, context->a2);
+   context->isStage0Built = 1;
+}
+
+/* Stage 1: populate rows12, rows13, and reset the lazy subtable22/23 caches. */
+/* Deferred until some candidate at index a actually has a non-empty S11.     */
+static void initLAContextStage1(LAContext *context) {
+   getoffsetcount(context->b1, context->b2, context->a2,
+                  &context->rows12, &context->numRows12);
+   if (!context->numRows12) {
+      context->numRows13 = 0;
+      context->isStage1Built = 1;
+      return;
+   }
+
+   if (context->isSingleRow13) {
+      context->rows13 = &context->singleRow13;
+      context->numRows13 = 1;
+   }
+   else {
+      getoffsetcount(context->c1, context->c2, context->b2,
+                     &context->rows13, &context->numRows13);
+      if (!context->numRows13) {
+         context->isStage1Built = 1;
+         return;
+      }
+   }
+
+   if (context->numRows12 > context->capacity12) {
+      context->capacity12 = 2 * context->numRows12;
+      uint16_t **newSubtables22 = (uint16_t **)realloc(
+         context->subtables22, (size_t)context->capacity12 * sizeof(*newSubtables22));
+      if (!newSubtables22) {
+         fprintf(stderr, "Error: out of memory allocating lookahead subtables22\n");
+         exit(1);
+      }
+      context->subtables22 = newSubtables22;
+   }
+   if (context->numRows13 > context->capacity13) {
+      context->capacity13 = 2 * context->numRows13;
+      uint16_t **newSubtables23 = (uint16_t **)realloc(
+         context->subtables23, (size_t)context->capacity13 * sizeof(*newSubtables23));
+      if (!newSubtables23) {
+         fprintf(stderr, "Error: out of memory allocating lookahead subtables23\n");
+         exit(1);
+      }
+      context->subtables23 = newSubtables23;
+   }
+
+   memset(context->subtables22, 0, (size_t)context->numRows12 * sizeof(*context->subtables22));
+   memset(context->subtables23, 0, (size_t)context->numRows13 * sizeof(*context->subtables23));
+   context->isStage1Built = 1;
+}
+
+/* Per-thread scratch for collecting non-empty S22(row12, row11) slices     */
+/* across row11 in rows11 before iterating over rows13 / rows23.              */
+static _Thread_local const uint16_t **laSlices22 = NULL;
+static _Thread_local int *laSliceLengths22 = NULL;
+static _Thread_local int laSliceCapacity22 = 0;
+
+static void growLASlices22(int requiredCount) {
+   int newCapacity = 2 * requiredCount;
+   const uint16_t **newSlices = (const uint16_t **)realloc(
+      (void *)laSlices22, (size_t)newCapacity * sizeof(*newSlices));
+   if (!newSlices) {
+      fprintf(stderr, "Error: out of memory allocating lookahead slice pointers\n");
+      exit(1);
+   }
+   laSlices22 = newSlices;
+
+   int *newLengths = (int *)realloc(
+      laSliceLengths22, (size_t)newCapacity * sizeof(*newLengths));
+   if (!newLengths) {
+      fprintf(stderr, "Error: out of memory allocating lookahead slice lengths\n");
+      exit(1);
+   }
+   laSliceLengths22 = newLengths;
+   laSliceCapacity22 = newCapacity;
+}
+
+static int lookAheadWithContext(row *pRows, int a, int pPhase) {
+   #ifndef QSIMPLE
+   /* When TRIPLEOFF(pPhase) == PERIOD, row13 is pRows[a] (the candidate itself) */
+   /* rather than a fixed ancestor row, so it cannot be cached across siblings. */
+   if (TRIPLEOFF(pPhase) == PERIOD)
+      return lookAheadOriginal(pRows, a, pPhase);
+   #endif
+
+   LAContext *context = getLAContext(a);
+   if (UNLIKELY(!context->isStage0Built))
+      initLAContextStage0(context, pRows, a, pPhase);
+
+   int numRows11;
+   const uint16_t *rows11 = getSubtableSlice(context->subtable11, pRows[a], &numRows11);
+   if (!numRows11)
+      return 0;
+
+   if (!context->isStage1Built)
+      initLAContextStage1(context);
+   if (!context->numRows12 || !context->numRows13)
+      return 0;
+
+   if (UNLIKELY(numRows11 > laSliceCapacity22))
+      growLASlices22(numRows11);
+
+   for (int index12 = 0; index12 < context->numRows12; ++index12) {
+      const row row12 = context->rows12[index12];
+      const uint16_t *subtable22 = context->subtables22[index12];
+      if (!subtable22)
+         subtable22 = context->subtables22[index12] = getoffset2(context->b2, row12);
+
+      /* Collect all non-empty S22(row12, row11) slices for row11 in rows11 */
+      int numSlices22 = 0;
+      for (int index11 = 0; index11 < numRows11; ++index11) {
+         int sliceLength;
+         const uint16_t *sliceRows = getSubtableSlice(subtable22, rows11[index11], &sliceLength);
+         if (!sliceLength)
+            continue;
+         laSlices22[numSlices22] = sliceRows;
+         laSliceLengths22[numSlices22] = sliceLength;
+         ++numSlices22;
+      }
+      if (!numSlices22)
+         continue;
+
+      for (int index13 = 0; index13 < context->numRows13; ++index13) {
+         const row row13 = context->rows13[index13];
+         const uint16_t *subtable23 = context->subtables23[index13];
+         if (!subtable23)
+            subtable23 = context->subtables23[index13] = getoffset2(context->c2, row13);
+
+         int numRows23;
+         const uint16_t *rows23 = getSubtableSlice(subtable23, row12, &numRows23);
+         if (!numRows23)
+            continue;
+
+         for (int index23 = 0; index23 < numRows23; ++index23) {
+            const uint16_t *subtable33 = getoffset2(row13, rows23[index23]);
+            for (int sliceIndex = 0; sliceIndex < numSlices22; ++sliceIndex) {
+               const uint16_t *sliceRows = laSlices22[sliceIndex];
+               const int sliceLength = laSliceLengths22[sliceIndex];
+               for (int entryIndex = 0; entryIndex < sliceLength; ++entryIndex) {
+                  if (BITSET(subtable33, sliceRows[entryIndex]))
+                     return 1;
+               }
+            }
+         }
+      }
+   }
+   return 0;
+}
+#else
+   #define invalidateLAContext(rowIndex) ((void)0)
+   #define invalidateAllLAContexts() ((void)0)
+#endif
+
+int lookAhead(row *pRows, int a, int pPhase){
+#if !defined(NOCACHE) && defined(QSIMPLE)
+   /* With QSIMPLE + lookahead cache enabled, always use the original code path */
+   return lookAheadOriginal(pRows, a, PPHASE_ARG);
+#else
+   #ifndef NOCACHE
+   /* With the lookahead cache enabled, keep the original code path */
+   if (params[P_CACHEMEM] != 0)
+      return lookAheadOriginal(pRows, a, PPHASE_ARG);
+   #endif
+   #ifdef USE_LA_CONTEXT
+      #ifdef LA_VERIFY
+      {
+         int ctxResult = lookAheadWithContext(pRows, a, PPHASE_ARG);
+         int origResult = lookAheadOriginal(pRows, a, PPHASE_ARG);
+         if (ctxResult != origResult) {
+            fprintf(stderr, "LOOKAHEAD MISMATCH context=%d original=%d\n", ctxResult, origResult);
+            abort();
+         }
+         return ctxResult;
+      }
+      #else
+      return lookAheadWithContext(pRows, a, PPHASE_ARG);
+      #endif
+   #else
+      return lookAheadOriginal(pRows, a, PPHASE_ARG);
+   #endif
+#endif
 }
 
 /* Testing for subperiodic patterns
@@ -371,6 +668,7 @@ void process(node theNode)
       pRows[i] = ROW(x);
       x = PARENT(x);
    }
+   invalidateLAContext(currRow);   /* new parent node: forget cached lookahead context */
    
    ++pPhase;
    if (pPhase == period) pPhase = 0;
@@ -438,7 +736,7 @@ void process(node theNode)
          
          if (!dropped){
             /* eliminate extension if it gets too short */
-            if (!dropped && deepRows[deepIndex][1] > deepRows[deepIndex][0]){
+            if (deepRows[deepIndex][1] > deepRows[deepIndex][0]){
                free(deepRows[deepIndex]);
                deepRows[deepIndex] = 0;
             }
@@ -499,6 +797,8 @@ int depthFirst(node theNode, uint16_t howDeep, const uint16_t **pInd, int *pRema
    node x = theNode;
    uint32_t startRow = 2*PERIOD + 1;
    uint32_t currRow = startRow;
+
+   invalidateAllLAContexts();   /* new node: forget all cached lookahead contexts */
    
    int i;
    for (i = currRow - 1; i >= 0; --i){
@@ -578,18 +878,19 @@ int depthFirst(node theNode, uint16_t howDeep, const uint16_t **pInd, int *pRema
          
          continue;
       }
-      
+
       /* Check next row with fixed-depth look ahead and add it if it passes */
       pRows[currRow] = *(pInd[currRow] - pRemain[currRow]);
       --pRemain[currRow];
       if (!lookAhead(pRows, currRow, pPhase))
          continue;
-      
+
       ++currRow;
 #ifndef QSIMPLE   /* The value of pPhase doesn't matter for QSIMPLE, so avoid calculating it in the main loop. */
       ++pPhase;
       if (pPhase == period) pPhase = 0;
 #endif
+      invalidateLAContext((int)currRow);   /* entering a new node: its lookahead context must be rebuilt */
       
       /* Test for early exit conditions */
       if ( atomic_load_explicit(forceExit, memory_order_relaxed)
