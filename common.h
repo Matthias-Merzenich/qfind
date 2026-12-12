@@ -975,6 +975,9 @@ void resetHash(void) {
 }
 
 int hashPhase = 0;
+int canonPhase[MAXPERIOD];
+int perm[MAXPERIOD][2 * MAXPERIOD];
+uint8_t *nodePhase = 0;
 
 static inline size_t hashFunction(node b, row r) {
    uint32_t h = r;
@@ -1015,25 +1018,103 @@ static inline int sameFlipped(node p, node q, row r) {
    return 1;
 }
 
+static inline size_t hashFunctionPhase(node b, row r, int ph) {
+   row buf[2 * MAXPERIOD];
+   buf[0] = r;
+   for (int i = 1; i < nRowsInState; i++) {
+      buf[i] = ROW(b);
+      b = PARENT(b);
+   }
+   uint32_t h = (uint32_t)canonPhase[ph];
+   for (int k = 0; k < nRowsInState; k++) {
+      row v = buf[perm[ph][k]];
+      h = (h * 269) + v;
+      if (params[P_SYMMETRY] == SYM_ASYM) h += flip[v];
+   }
+   h += (h >> 16) * 269;
+   h += (h >> 8) * 269;
+   return (size_t)(h & HASHMASK);
+}
+
+static inline int samePhase(node p, node q, row r, int phaseP, int phaseQ) {
+   if (canonPhase[phaseP] != canonPhase[phaseQ]) return 0;
+   row bufP[2 * MAXPERIOD];
+   row bufQ[2 * MAXPERIOD];
+   for (int i = 0; i < nRowsInState; i++) {
+      if (p >= QSIZE || EMPTY(p)) return 0;
+      bufP[i] = ROW(p);
+      p = PARENT(p);
+   }
+   bufQ[0] = r;
+   for (int i = 1; i < nRowsInState; i++) {
+      if (q >= QSIZE || EMPTY(q)) return 0;
+      bufQ[i] = ROW(q);
+      q = PARENT(q);
+   }
+   for (int k = 0; k < nRowsInState; k++) {
+      if (bufP[perm[phaseP][k]] != bufQ[perm[phaseQ][k]]) return 0;
+   }
+   return 1;
+}
+
+static inline int sameFlippedPhase(node p, node q, row r, int phaseP, int phaseQ) {
+   if (canonPhase[phaseP] != canonPhase[phaseQ]) return 0;
+   row bufP[2 * MAXPERIOD];
+   row bufQ[2 * MAXPERIOD];
+   for (int i = 0; i < nRowsInState; i++) {
+      if (p >= QSIZE || EMPTY(p)) return 0;
+      bufP[i] = ROW(p);
+      p = PARENT(p);
+   }
+   bufQ[0] = r;
+   for (int i = 1; i < nRowsInState; i++) {
+      if (q >= QSIZE || EMPTY(q)) return 0;
+      bufQ[i] = ROW(q);
+      q = PARENT(q);
+   }
+   for (int k = 0; k < nRowsInState; k++) {
+      if (flip[bufP[perm[phaseP][k]]] != bufQ[perm[phaseQ][k]]) return 0;
+   }
+   return 1;
+}
+
 /* test if we've seen this child before */
 static inline int isVisited(node b, row r) {
    if (same(0,b,r)) return 1;
    if (hash != 0) {
-      size_t hashVal = hashFunction(b,r);
-      node hashNode = hash[hashVal];
-      if (hashNode == 0)
-         return 0;
-      else if (same(hashNode,b,r))
-         return 1;
-      else if (params[P_SYMMETRY] == SYM_ASYM && sameFlipped(hashNode,b,r))
-         return 1;
+      if (!hashPhase) {
+         size_t hashVal = hashFunction(b,r);
+         node hashNode = hash[hashVal];
+         if (hashNode == 0)
+            return 0;
+         else if (same(hashNode,b,r))
+            return 1;
+         else if (params[P_SYMMETRY] == SYM_ASYM && sameFlipped(hashNode,b,r))
+            return 1;
+      } else {
+         int phaseQ = (nodePhase[b] + 1) % period;
+         size_t hashVal = hashFunctionPhase(b, r, phaseQ);
+         node hashNode = hash[hashVal];
+         if (hashNode == 0)
+            return 0;
+         int phaseP = nodePhase[hashNode];
+         if (samePhase(hashNode, b, r, phaseP, phaseQ))
+            return 1;
+         else if (params[P_SYMMETRY] == SYM_ASYM && sameFlippedPhase(hashNode, b, r, phaseP, phaseQ))
+            return 1;
+      }
    }
    return 0;
 }
 
 /* Add node (NOT child) to hash table */
 static inline void setVisited(node b) {
-   if (hash != 0) hash[ hashFunction(PARENT(b),ROW(b)) ] = b;
+   if (hash != 0) {
+      if (!hashPhase)
+         hash[ hashFunction(PARENT(b),ROW(b)) ] = b;
+      else
+         hash[ hashFunctionPhase(PARENT(b), ROW(b), nodePhase[b]) ] = b;
+   }
 }
 
 /* ============================================== */
@@ -1439,6 +1520,10 @@ static inline void enqueueRaw(node b, row r) {
          base[i>>BASEBITS] = b;
          rows[i] = r;
       } else rows[i] = (row)(o << width) + r;
+   }
+   if (nodePhase != 0) {
+      if (i == 0) nodePhase[0] = (uint8_t)(period - 1);
+      else nodePhase[i] = (uint8_t)((nodePhase[b] + 1) % period);
    }
 }
 
@@ -2563,10 +2648,19 @@ void loadState(void) {
       exit(1);
    }
    
+   hashPhase = (gcd(period, offset) > 1);
    if (hashBits == 0) hash = 0;
    else {
       hash = (node*)malloc(HASHSIZE*sizeof(node));
       if (hash == 0) printf("Unable to allocate hash table, duplicate elimination disabled\n");
+   }
+   if (hashPhase && hash != 0) {
+      nodePhase = (uint8_t*)malloc(QSIZE * sizeof(uint8_t));
+      if (nodePhase == 0) {
+         printf("Unable to allocate node phase array, duplicate elimination disabled\n");
+         free(hash);
+         hash = 0;
+      }
    }
    
    /* Load up BFS queue */
@@ -2619,6 +2713,9 @@ void loadState(void) {
    flip = (row*)malloc(sizeof(*flip)<<width);
    makeFlip();
    
+#ifndef QSIMPLE
+   makePhases();
+#endif
    /* complete compaction */
    doCompactPart2();
    
@@ -3156,6 +3253,14 @@ void searchSetup(void) {
          hash = (node*)malloc(HASHSIZE*sizeof(node));
          if (hash == 0) printf("Unable to allocate hash table, duplicate elimination disabled\n");
       }
+      if (hashPhase && hash != 0) {
+         nodePhase = (uint8_t*)malloc(QSIZE * sizeof(uint8_t));
+         if (nodePhase == 0) {
+            printf("Unable to allocate node phase array, duplicate elimination disabled\n");
+            free(hash);
+            hash = 0;
+         }
+      }
       
       deepRows = (row**)calloc(1LLU << (params[P_DEPTHLIMIT] + 1), sizeof(*deepRows));
       deepRowIndices = (uint32_t*)calloc(QSIZE, sizeof(*deepRowIndices));
@@ -3250,6 +3355,8 @@ void searchSetup(void) {
       free(base);
       free(rows);
       free(hash);
+      free(nodePhase);
+      nodePhase = 0;
       
       uint32_t deepIndex;
       for (deepIndex = 0; deepIndex < 1LLU << (params[P_DEPTHLIMIT] + 1); ++deepIndex){
@@ -3322,6 +3429,8 @@ void searchSetup(void) {
          free(base);
          free(rows);
          free(hash);
+         free(nodePhase);
+         nodePhase = 0;
          free(deepRows);
          free(deepRowIndices);
       }

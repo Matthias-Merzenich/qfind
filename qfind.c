@@ -115,6 +115,19 @@
 #ifndef QSIMPLE
 int fwdOff[MAXPERIOD], backOff[MAXPERIOD], doubleOff[MAXPERIOD], tripleOff[MAXPERIOD];
 
+static inline int floorDiv(int a, int b) {
+   int q = a / b;
+   int r = a % b;
+   if (r != 0 && ((r < 0) != (b < 0))) q--;
+   return q;
+}
+
+static inline int posMod(int a, int b) {
+   int r = a % b;
+   if (r < 0) r += (b < 0 ? -b : b);
+   return r;
+}
+
 void makePhases(void){
    int i;
    for (i = 0; i < period; i++) backOff[i] = -1;
@@ -140,6 +153,128 @@ void makePhases(void){
       int j = (i - fwdOff[i]);
       if (j < 0) j += period;
       tripleOff[i] = fwdOff[i] + doubleOff[j];
+   }
+
+   if (hashPhase) {
+      int t0[MAXPERIOD], y0[MAXPERIOD], qAtT[MAXPERIOD];
+      int ymax[MAXPERIOD][MAXPERIOD];
+      int canonGenShift[MAXPERIOD], canonYShift[MAXPERIOD];
+
+      /* Spacetime coordinates */
+      /* Here the phase q corresponds to the BFS depth modulo the period,  */
+      /* rather than the standard sequential order of generations of a     */
+      /* periodic pattern.                                                 */
+      /* Starting at BFS depth = 0 (phase q = 0, generation 0, row y = 0), */
+      /* follow row y = 0 forward through generations gen = 0..period-1    */
+      /* using backOff[q] to advance depth.  For the row at BFS depth      */
+      /* q (0 <= q < period), y0[q] = -(depth / period) is its vertical    */
+      /* row coordinate relative to y = 0, and t0[q] is its generation.    */
+      /* qAtT[gen] maps generation to phase.                               */
+      int q = 0;
+      int depth = 0;
+      for (int gen = 0; gen < period; gen++) {
+         t0[q] = gen;
+         y0[q] = -(depth / period);
+         qAtT[gen] = q;
+         depth += backOff[q];
+         q = (q + backOff[q]) % period;
+      }
+
+      /* Frontier profile */
+      /* Suppose the BFS has just placed a row at BFS depth p (0 <= p < period). */
+      /* Any generation whose phase q in [0..period-1] satisfies q <= p already  */
+      /* has its row at y0[q] filled; any generation with q > p has not reached  */
+      /* y0[q] yet, so its newest filled row is one cycle earlier at y0[q] - 1.  */
+      /* ymax[p][gen] records this frontier row coordinate for each generation.  */
+      for (int p = 0; p < period; p++) {
+         for (int gen = 0; gen < period; gen++) {
+            int q = qAtT[gen];
+            ymax[p][gen] = y0[q] - (q > p ? 1 : 0);
+         }
+      }
+
+      /* Phase equivalence classes */
+      /* Group phases whose frontier profiles ymax[p][] are identical up to a */
+      /* shift in generation (genShift) and vertical row (yShift), accounting */
+      /* for the spaceship's row shift by -offset every period.  Each phase p */
+      /* maps to the smallest matching phase c <= p (defaulting to p if there */
+      /* is no earlier match).                                                */
+      for (int p = 0; p < period; p++) {
+         canonPhase[p] = p;
+         canonGenShift[p] = 0;
+         canonYShift[p] = 0;
+         int found = 0;
+         for (int c = 0; c < p && !found; c++) {
+            for (int genShift = 0; genShift < period; genShift++) {
+               int yShift = ymax[p][genShift] - ymax[c][0];
+               int match = 1;
+               for (int gen = 0; gen < period; gen++) {
+                  int shiftedGen = gen + genShift;
+                  int shiftedY = ymax[p][shiftedGen % period]
+                                 - offset * (shiftedGen / period);
+                  if (shiftedY != ymax[c][gen] + yShift) {
+                     match = 0;
+                     break;
+                  }
+               }
+               if (match) {
+                  canonPhase[p] = c;
+                  canonGenShift[p] = genShift;
+                  canonYShift[p] = yShift;
+                  found = 1;
+                  break;
+               }
+            }
+         }
+      }
+
+      /* Canonical permutation */
+      /* For each phase p and each canonical history slot canonIdx (0..2*period-1) */
+      /* of its representative c = canonPhase[p], find the matching history index  */
+      /* rowIdx behind p by mapping canonIdx -> (y, gen) in c's frame, shifting    */
+      /* into p's frame, wrapping gen into [0..period-1], and mapping back to p.   */
+      /* Recall that a node's state in the search tree is a sequence of 2*period   */
+      /* rows.  For a phase-p node, perm[p][i] is how many steps back to find the  */
+      /* row that corresponds to the row i steps back in the canonical phase       */
+      /* c = canonPhase[p] of p's equivalence class.  We can then compare two      */
+      /* nodes a (at phase p) and b (at phase q) in the same equivalence class by  */
+      /* comparing the row perm[p][i] steps back from a with the row perm[q][i]    */
+      /* steps back from b for all i in [0..2*period-1].                           */
+      for (int p = 0; p < period; p++) {
+         int c = canonPhase[p];
+         int seen[2 * MAXPERIOD] = {0};
+         for (int canonIdx = 0; canonIdx < 2 * period; canonIdx++) {
+            /* 1. Spacetime coordinate of slot canonIdx behind canonical phase c */
+            int canonDepth = c - canonIdx;
+            int canonQ = posMod(canonDepth, period);
+            int canonCycle = floorDiv(canonDepth, period);
+            int canonY = y0[canonQ] + canonCycle;
+            int canonGen = t0[canonQ];
+
+            /* 2. Shift into phase p's coordinate frame */
+            int targetY = canonY + canonYShift[p];
+            int targetGen = canonGen + canonGenShift[p];
+
+            /* 3. Wrap generation into [0..period-1] via (y, gen + period) == (y + offset, gen) */
+            int genWrap = floorDiv(targetGen, period);
+            int wrappedGen = posMod(targetGen, period);
+            int wrappedY = targetY + offset * genWrap;
+
+            /* 4. Convert (wrappedY, wrappedGen) back to a history offset behind p */
+            int targetQ = qAtT[wrappedGen];
+            int targetDepth = (wrappedY - y0[targetQ]) * period + targetQ;
+            int rowIdx = p - targetDepth;
+
+            /* defensive error check in case any future modifications above break things */
+            if (rowIdx < 0 || rowIdx >= 2 * period || seen[rowIdx]) {
+               fprintf(stderr, "Internal error: invalid perm[%d][%d]=%d (period=%d, offset=%d)\n",
+                       p, canonIdx, rowIdx, period, offset);
+               abort();
+            }
+            seen[rowIdx] = 1;
+            perm[p][canonIdx] = rowIdx;
+         }
+      }
    }
 }
 #endif
