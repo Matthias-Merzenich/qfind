@@ -1090,20 +1090,6 @@ int main(int argc, char *argv[]){
    parseOptions(argc, argv);
    searchSetup();
    
-#ifndef QSIMPLE
-   /* make phase tables for determining equivalent subperiodic rows */
-   if (gcd(period,offset) > 1){
-      int div1 = smallestDivisor(gcd(period,offset));
-      makeEqRows(period / div1,0);
-      int div2 = gcd(period,offset);
-      while (div2 % div1 == 0) div2 /= div1;
-      if (div2 != 1)
-         makeEqRows(period / smallestDivisor(div2),1);
-      else                                /* If gcd(period,offset) has only one prime divisor, just  */
-         makeEqRows(period / div1,1);     /* reuse it.  We don't run the subperiod check very often. */
-   }
-#endif
-   
    printf("Starting search\n");
    fflush(stdout);
    

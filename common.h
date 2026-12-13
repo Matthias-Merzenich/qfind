@@ -93,7 +93,6 @@ char *initRows;
 int params[NUM_PARAMS];
 int width;
 int nRowsInState;                /* Could be replaced with 2*period.  Should be removed. */
-int phase;
 
 int period;
 int offset;
@@ -605,7 +604,7 @@ uint16_t *makeRow(int row1, int row2);
 /* getoffset() returns a pointer to a lookup table where further information */
 /* is found.  It is used in getoffsetcount() and in lookAhead().             */
 uint16_t *getoffset(int row12) {
-   uint16_t *r = atomic_load_explicit(&gInd3[row12], memory_order_relaxed);
+   uint16_t *r = atomic_load_explicit(&gInd3[row12], memory_order_acquire);
    if (r == 0)
       r = makeRow(row12 >> width, row12 & ((1 << width) - 1));
    return r;
@@ -727,6 +726,10 @@ uint16_t *bmalloc(int siz) {
 #else
       bbuf = (uint16_t *)calloc((size_t) bbuf_left, sizeof(uint16_t));
 #endif
+      if (!bbuf) {
+         printError("Unable to allocate lookup table memory\n");
+         exit(1);
+      }
    }
    uint16_t *r = bbuf;
    bbuf += siz;
@@ -891,7 +894,7 @@ uint16_t *makeRow(int row1, int row2) {
             rowHash[h] = (row1 << width) + row2 + 1;
             if (++rowHashCount * 2 > rowHashCap) {
                /* gInd3 must already point at it before it can be rehashed */
-               atomic_store_explicit(&gInd3[(row1<<width)+row2], result, memory_order_relaxed);
+               atomic_store_explicit(&gInd3[(row1<<width)+row2], result, memory_order_release);
                growRowHash();
             }
             break;
@@ -907,7 +910,7 @@ uint16_t *makeRow(int row1, int row2) {
          }
          h = (h + 1) & (rowHashCap - 1);
       }
-      atomic_store_explicit(&gInd3[(row1<<width)+row2], result, memory_order_relaxed);
+      atomic_store_explicit(&gInd3[(row1<<width)+row2], result, memory_order_release);
    }
    
    return result;
@@ -920,7 +923,7 @@ uint16_t *makeRow(int row1, int row2) {
 **   the edge conditions appropriately.
 */
 void genStatCounts(void) {
-   int *cnt = (int*)calloc(1LL << width, 128 * sizeof(int));
+   uint32_t *cnt = (uint32_t*)calloc(1LL << width, 128 * sizeof(uint32_t));
    for (int i=0; i<128<<width; i++)
       cnt[i] = 0;
    int s = 0;
@@ -1547,7 +1550,6 @@ static inline node dequeue(void) {
       queuePhase = (queuePhase+1)%period;
       nextRephase = qTail;
    }
-   phase = queuePhase;
    ++deepQHead;
    return qHead++;
 }
@@ -2701,7 +2703,9 @@ void loadState(void) {
       for (i = 1; i < j + 1 + 2; ++i){
          deepRows[theDeepIndex][i] = (row) loadUInt(fp);
       }
-      if (deepQTail >= QSIZE)
+      if (deepQTail >= QSIZE
+          || theDeepIndex >= (1LLU << (params[P_DEPTHLIMIT] + 1))
+          || j > UINT16_MAX)
          loadFail();
       deepRowIndices[deepQTail] = theDeepIndex;
       ++theDeepIndex;
@@ -3455,7 +3459,7 @@ void searchSetup(void) {
    }
    totalCache = (cacheentry *)calloc((size_t) ((cachesize + 5) * params[P_NUMTHREADS]), 
                                      sizeof(cacheentry));
-   cache = (cacheentry **)calloc(params[P_NUMTHREADS], sizeof(**cache));
+   cache = (cacheentry **)calloc(params[P_NUMTHREADS], sizeof(*cache));
    
    for (k = 0; k < params[P_NUMTHREADS]; k++)
       cache[k] = totalCache + (cachesize + 5) * k;
