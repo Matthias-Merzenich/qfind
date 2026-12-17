@@ -102,10 +102,6 @@
    #define PPHASE_ARG pPhase
 #endif
 
-#if !defined(QSIMPLE) || (defined(NOCACHE) && 3*OFFSET != PERIOD)
-   #define USE_LA_CONTEXT
-#endif
-
 #ifdef QSIMPLE
    #if PERIOD > MAXPERIOD
       #error "maximum allowed PERIOD exceeded."
@@ -279,15 +275,44 @@ void makePhases(void){
 }
 #endif
 
-#if !defined(NOCACHE) || defined(LA_VERIFY) || !defined(QSIMPLE) || 3*OFFSET == PERIOD
+/* Pull out the inner lookahead loops so we can check params[P_TABLEMODE]   */
+/* once outside the loop.  getoffset2() can call makeRow(), so the compiler */
+/* won't hoist the check on its own.  Passing tableMode as a constant lets  */
+/* the optimizer specialize each version without duplicating the loop code. */
+static inline int hasNonEmptyBucket(const uint16_t *subtable, int targetRow, int tableMode) {
+   switch (tableMode) {
+      case TABLE_COMPACT:
+         return BITSET(subtable, targetRow);
+      case TABLE_ORIGINAL:
+         return subtable[targetRow + 1] != subtable[targetRow];
+      default:
+         return 0;
+   }
+}
+
+static inline int lookAheadOriginalInner(const uint16_t *riStart23, int numRows23,
+                                         const uint16_t *riStart22, int numRows22,
+                                         int row13, int tableMode) {
+   for (int ri23 = 0; ri23 < numRows23; ++ri23) {
+      int row23 = riStart23[ri23];
+      const uint16_t *p = getoffset2(row13, row23);
+      for (int ri22 = 0; ri22 < numRows22; ++ri22) {
+         int row22 = riStart22[ri22];
+         if (hasNonEmptyBucket(p, row22, tableMode))
+            return 1;
+      }
+   }
+   return 0;
+}
+
 static int lookAheadOriginal(row *pRows, int a, int pPhase){
    (void)pPhase;
    /* indices: first digit represents vertical offset,      */
    /*          second digit represents generational offset  */
-   int ri11, ri12, ri13, ri22, ri23;
+   int ri11, ri12, ri13;
    const uint16_t *riStart11, *riStart12, *riStart13, *riStart22, *riStart23;
    int numRows11, numRows12, numRows13, numRows22, numRows23;
-   int row11, row12, row13, row22, row23;
+   int row11, row12, row13;
 #ifndef NOCACHE
    int k;
 #endif
@@ -356,18 +381,14 @@ static int lookAheadOriginal(row *pRows, int a, int pPhase){
                            row13, row12, &riStart23, &numRows23);
             if (!numRows23) continue;
             
-            for (ri23 = 0; ri23 < numRows23; ++ri23){
-               row23 = riStart23[ri23];
-               const uint16_t *p = getoffset2(row13, row23);
-               for (ri22 = 0; ri22 < numRows22; ++ri22){
-                  row22 = riStart22[ri22];
-                  if (BITSET(p, row22)) {
+            int found = (params[P_TABLEMODE] == TABLE_COMPACT)
+               ? lookAheadOriginalInner(riStart23, numRows23, riStart22, numRows22, row13, TABLE_COMPACT)
+               : lookAheadOriginalInner(riStart23, numRows23, riStart22, numRows22, row13, TABLE_ORIGINAL);
+            if (found) {
 #ifndef NOCACHE
-                     setCacheKey(k, 1);
+               setCacheKey(k, 1);
 #endif
-                     return 1;
-                  }
-               }
+               return 1;
             }
          }
       }
@@ -377,9 +398,6 @@ static int lookAheadOriginal(row *pRows, int a, int pPhase){
 #endif
    return 0;
 }
-#endif
-
-#ifdef USE_LA_CONTEXT
 
 #if defined(__GNUC__) || defined(__clang__)
    #define LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -557,13 +575,31 @@ static void growLASlices22(int requiredCount) {
    laSliceCapacity22 = newCapacity;
 }
 
+static inline int lookAheadContextInner(row row13, const uint16_t *rows23, int numRows23,
+                                        int numSlices22, int tableMode) {
+   for (int index23 = 0; index23 < numRows23; ++index23) {
+      const uint16_t *subtable33 = getoffset2(row13, rows23[index23]);
+      for (int sliceIndex = 0; sliceIndex < numSlices22; ++sliceIndex) {
+         const uint16_t *sliceRows = laSlices22[sliceIndex];
+         const int sliceLength = laSliceLengths22[sliceIndex];
+         for (int entryIndex = 0; entryIndex < sliceLength; ++entryIndex) {
+            if (hasNonEmptyBucket(subtable33, sliceRows[entryIndex], tableMode))
+               return 1;
+         }
+      }
+   }
+   return 0;
+}
+
 static int lookAheadWithContext(row *pRows, int a, int pPhase) {
-   #ifndef QSIMPLE
+#ifndef QSIMPLE
    /* When TRIPLEOFF(pPhase) == PERIOD, row13 is pRows[a] (the candidate itself) */
    /* rather than a fixed ancestor row, so it cannot be cached across siblings. */
    if (TRIPLEOFF(pPhase) == PERIOD)
       return lookAheadOriginal(pRows, a, pPhase);
-   #endif
+#elif 3*OFFSET == PERIOD
+   return lookAheadOriginal(pRows, a, pPhase);
+#endif
 
    LAContext *context = getLAContext(a);
    if (UNLIKELY(!context->isStage0Built))
@@ -613,54 +649,32 @@ static int lookAheadWithContext(row *pRows, int a, int pPhase) {
          if (!numRows23)
             continue;
 
-         for (int index23 = 0; index23 < numRows23; ++index23) {
-            const uint16_t *subtable33 = getoffset2(row13, rows23[index23]);
-            for (int sliceIndex = 0; sliceIndex < numSlices22; ++sliceIndex) {
-               const uint16_t *sliceRows = laSlices22[sliceIndex];
-               const int sliceLength = laSliceLengths22[sliceIndex];
-               for (int entryIndex = 0; entryIndex < sliceLength; ++entryIndex) {
-                  if (BITSET(subtable33, sliceRows[entryIndex]))
-                     return 1;
-               }
-            }
-         }
+         int found = (params[P_TABLEMODE] == TABLE_COMPACT)
+            ? lookAheadContextInner(row13, rows23, numRows23, numSlices22, TABLE_COMPACT)
+            : lookAheadContextInner(row13, rows23, numRows23, numSlices22, TABLE_ORIGINAL);
+         if (found)
+            return 1;
       }
    }
    return 0;
 }
-#else
-   #define invalidateLAContext(rowIndex) ((void)0)
-   #define invalidateAllLAContexts() ((void)0)
-#endif
 
 int lookAhead(row *pRows, int a, int pPhase){
-#if !defined(NOCACHE) && defined(QSIMPLE)
-   /* With QSIMPLE + lookahead cache enabled, always use the original code path */
-   return lookAheadOriginal(pRows, a, PPHASE_ARG);
-#else
-   #ifndef NOCACHE
-   /* With the lookahead cache enabled, keep the original code path */
-   if (params[P_CACHEMEM] != 0)
+   if (params[P_LOOKAHEAD] == LA_ORIGINAL)
       return lookAheadOriginal(pRows, a, PPHASE_ARG);
-   #endif
-   #ifdef USE_LA_CONTEXT
-      #ifdef LA_VERIFY
-      {
-         int ctxResult = lookAheadWithContext(pRows, a, PPHASE_ARG);
-         int origResult = lookAheadOriginal(pRows, a, PPHASE_ARG);
-         if (ctxResult != origResult) {
-            fprintf(stderr, "LOOKAHEAD MISMATCH context=%d original=%d\n", ctxResult, origResult);
-            abort();
-         }
-         return ctxResult;
+   #ifdef LA_VERIFY
+   {
+      int ctxResult = lookAheadWithContext(pRows, a, PPHASE_ARG);
+      int origResult = lookAheadOriginal(pRows, a, PPHASE_ARG);
+      if (ctxResult != origResult) {
+         fprintf(stderr, "LOOKAHEAD MISMATCH context=%d original=%d\n", ctxResult, origResult);
+         abort();
       }
-      #else
-      return lookAheadWithContext(pRows, a, PPHASE_ARG);
-      #endif
+      return ctxResult;
+   }
    #else
-      return lookAheadOriginal(pRows, a, PPHASE_ARG);
+   return lookAheadWithContext(pRows, a, PPHASE_ARG);
    #endif
-#endif
 }
 
 /* Testing for subperiodic patterns

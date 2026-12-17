@@ -40,7 +40,7 @@
 
 #define BANNER XSTR(WHICHPROGRAM)" v2.4b by Matthias Merzenich, 8 September 2025"
 
-#define FILEVERSION ((unsigned long) 2025090401)  /* yyyymmddnn */
+#define FILEVERSION ((unsigned long) 2026121601)  /* yyyymmddnn */
 
 #define MAXPERIOD 30
 #define MAXDUMPROOT 50     /* maximum allowed length of dump root */
@@ -75,8 +75,19 @@
 #define P_DUMPINTERVAL 21
 #define P_EVERYDEPTH 22
 #define P_EARLYEXIT 23
+#define P_TABLEMODE 24
+#define P_LOOKAHEAD 25
 
-#define NUM_PARAMS 24U
+#define NUM_PARAMS 26U
+
+#define TABLE_AUTO -1
+#define TABLE_ORIGINAL 0
+#define TABLE_COMPACT 1
+#define TABLE_AUTO_WIDTH 7
+
+#define LA_AUTO -1
+#define LA_ORIGINAL 0
+#define LA_CONTEXT 1
 
 #define SYM_UNDEF 0
 #define SYM_ASYM 1
@@ -591,13 +602,20 @@ static inline int tabFind(const uint16_t *t, int r, int *start) {
 /* Given subtable t and row r, return a pointer to bucket r's entries */
 /* and store the number of entries in *count.                         */
 static inline const uint16_t *getSubtableSlice(const uint16_t *subtable, int targetRow, int *count) {
+   if (params[P_TABLEMODE] == TABLE_ORIGINAL) {
+      uint16_t start = subtable[targetRow];
+      *count = subtable[targetRow + 1] - start;
+      return subtable + start;
+   }
    int start;
    *count = tabFind(subtable, targetRow, &start);
    return subtable + start;
 }
 
 /* total size in words of a stored table */
-static inline int tableWords(const uint16_t *t) { return t[HEADERWORDS]; }
+static inline int tableWords(const uint16_t *t) {
+   return params[P_TABLEMODE] == TABLE_COMPACT ? t[HEADERWORDS] : t[1 << width];
+}
 
 uint16_t *makeRow(int row1, int row2);
 
@@ -622,16 +640,16 @@ uint16_t *getoffset2(int row1, int row2) {
 **                                                                 **
 \* as well as the number (n) of such rows.                         */
 void getoffsetcount(int row1, int row2, int row3, const uint16_t** p, int *n) {
-   int start;
-   uint16_t *subTable = getoffset2(row1, row2);
-   *n = tabFind(subTable, row3, &start);
-   *p = subTable + start;
+   *p = getSubtableSlice(getoffset2(row1, row2), row3, n);
 }
 
 /* Like getoffsetcount(), but only gives the number of rows.  Currently unused. */
 int getcount(int row1, int row2, int row3) {
+   uint16_t *subTable = getoffset2(row1, row2);
+   if (params[P_TABLEMODE] == TABLE_ORIGINAL)
+      return subTable[row3 + 1] - subTable[row3];
    int start;
-   return tabFind(getoffset2(row1, row2), row3, &start);
+   return tabFind(subTable, row3, &start);
 }
 
 uint8_t *causesBirth;
@@ -847,32 +865,45 @@ uint16_t *makeRow(int row1, int row2) {
    }
 
    /* Build the table in a private buffer. */
-   int numNonEmpty = 0;
-   for (int row4 = 0; row4 < N; row4++) numNonEmpty += (cnt[row4] != 0);
-   const int offBase = maskWords + preWords + 2;
-   const int dataBase = offBase + numNonEmpty + 1;
-   const int tableSize = dataBase + good;
-   int start = dataBase;
-   int bucketIndex = 0;
-   const int lim = MIN(N, 64);   /* avoid out-of-bounds read from cnt when width < 6 */
-   for (int j = 0; j < preWords; j++) {
-      uint64_t jMask = 0;
-      scratchTable[maskWords + j] = (uint16_t)bucketIndex;
-      for (int bit = 0; bit < lim; bit++) {
-         int c = cnt[(j << 6) + bit];
-         if (c) {
-            jMask |= 1ULL << bit;
-            scratchTable[offBase + bucketIndex++] = (uint16_t)start;
-            cnt[(j << 6) + bit] = start;        /* now the next write position */
-            start += c;
+   int tableSize;
+   if (params[P_TABLEMODE] == TABLE_COMPACT) {
+      int numNonEmpty = 0;
+      for (int row4 = 0; row4 < N; row4++) numNonEmpty += (cnt[row4] != 0);
+      const int offBase = maskWords + preWords + 2;
+      const int dataBase = offBase + numNonEmpty + 1;
+      tableSize = dataBase + good;
+      int start = dataBase;
+      int bucketIndex = 0;
+      const int lim = MIN(N, 64);   /* avoid out-of-bounds read from cnt when width < 6 */
+      for (int j = 0; j < preWords; j++) {
+         uint64_t jMask = 0;
+         scratchTable[maskWords + j] = (uint16_t)bucketIndex;
+         for (int bit = 0; bit < lim; bit++) {
+            int c = cnt[(j << 6) + bit];
+            if (c) {
+               jMask |= 1ULL << bit;
+               scratchTable[offBase + bucketIndex++] = (uint16_t)start;
+               cnt[(j << 6) + bit] = start;        /* now the next write position */
+               start += c;
+            }
          }
+         for (int q = 0; q < 4; q++)
+            scratchTable[(j << 2) + q] = (uint16_t)(jMask >> (16 * q));
       }
-      for (int q = 0; q < 4; q++)
-         scratchTable[(j << 2) + q] = (uint16_t)(jMask >> (16 * q));
+      scratchTable[offBase + numNonEmpty] = (uint16_t)start;
+      scratchTable[maskWords + preWords] = (uint16_t)tableSize;
+      scratchTable[maskWords + preWords + 1] = (uint16_t)dataBase;
+   } else {
+      tableSize = 1 + N + good;
+      int start = 1 + N;
+      for (int row4 = 0; row4 < N; row4++) {
+         int c = cnt[row4];
+         scratchTable[row4] = (uint16_t)start;
+         cnt[row4] = start;                         /* now the next write position */
+         start += c;
+      }
+      scratchTable[N] = (uint16_t)start;
    }
-   scratchTable[offBase + numNonEmpty] = (uint16_t)start;
-   scratchTable[maskWords + preWords] = (uint16_t)tableSize;
-   scratchTable[maskWords + preWords + 1] = (uint16_t)dataBase;
    for (int i = 0; i < good; i++)
       scratchTable[cnt[gWork[i]]++] = (uint16_t)gWork2[i];
    
@@ -2121,6 +2152,10 @@ void printHelp(void) {
           "                                enable/disable early exit during deepening step\n"
           "                                when threads become idle (default: enabled)\n");
 #endif
+   printf("      --table-mode <(original|compact|auto)>\n"
+          "                                set lookup table format (default: auto)\n");
+   printf("      --lookahead <(original|context|auto)>\n"
+          "                                set lookahead method (default: auto)\n");
    printf("\n");
    printf("Memory options:\n");
    printf("  -c, --cache-mem <number>      allocate N megabytes per thread for lookahead\n"
@@ -2219,6 +2254,8 @@ void echoParams(void) {
 #endif
    if (params[P_MINEXTENSION]) printf("Save depth-first extensions of length at least %d\n",params[P_MINEXTENSION]);
    if (params[P_LONGEST] == 0) printf("Printing of longest partial result disabled\n");
+   printf("Lookup table format: %s\n", params[P_TABLEMODE] == TABLE_COMPACT ? "compact" : "original");
+   printf("Lookahead method: %s\n", params[P_LOOKAHEAD] == LA_CONTEXT ? "context" : "original");
    printf("\n");
 }
 
@@ -2282,6 +2319,7 @@ static void preview(void /*int allPhases*/) {
 int loadDumpFlag = 0;
 int previewFlag = 0;
 int initRowsFlag = 0;
+int tableModeFlag = 0;
 
 void optError(const char *errorMsg, const char *opt) {
    fprintf(stderr, "Error: %s%s\n", errorMsg, opt);
@@ -2511,6 +2549,8 @@ void checkParams(void) {
       printError("initial rows file cannot be used when the search state is loaded from a\n       "
                  "saved state.");
    }
+   if (tableModeFlag && loadDumpFlag)
+      printError("table mode cannot be changed when loading from a saved state.");
    if (params[P_WIDTH] > MAXWIDTH)
       printError("maximum allowed width (" XSTR(MAXWIDTH) ") exceeded.");
    if (params[P_NUMTHREADS] <= 0)
@@ -2799,6 +2839,8 @@ void setDefaultParams(void) {
    params[P_DUMPMODE] = D_OVERWRITE;
    params[P_EVERYDEPTH] = 0;
    params[P_EARLYEXIT] = 1;
+   params[P_TABLEMODE] = TABLE_AUTO;
+   params[P_LOOKAHEAD] = LA_AUTO;
 }
 
 /* =============== */
@@ -3013,6 +3055,8 @@ void parseOptions(int argc, char *argv[]) {
       {"enable-early-exit",   no_argument,       265},
       {"disable-early-exit",  no_argument,       266},
 #endif
+      {"table-mode",          required_argument, 267},
+      {"lookahead",           required_argument, 268},
       {0, 0, 0}   /* marks end of long options list */
    };
    
@@ -3201,6 +3245,33 @@ void parseOptions(int argc, char *argv[]) {
          case 266:   /* --disable-early-exit */
             params[P_EARLYEXIT] = 0;
             break;
+         case 267:   /* --table-mode */
+            tableModeFlag = 1;
+            switch(optArg[0]) {
+               case 'o': case 'O':
+                  params[P_TABLEMODE] = TABLE_ORIGINAL; break;
+               case 'c': case 'C':
+                  params[P_TABLEMODE] = TABLE_COMPACT; break;
+               case 'a': case 'A':
+                  params[P_TABLEMODE] = TABLE_AUTO; break;
+               default:
+                  optError("unrecognized table mode ", optArg);
+                  break;
+            }
+            break;
+         case 268:   /* --lookahead */
+            switch(optArg[0]) {
+               case 'o': case 'O':
+                  params[P_LOOKAHEAD] = LA_ORIGINAL; break;
+               case 'c': case 'C':
+                  params[P_LOOKAHEAD] = LA_CONTEXT; break;
+               case 'a': case 'A':
+                  params[P_LOOKAHEAD] = LA_AUTO; break;
+               default:
+                  optError("unrecognized lookahead method ", optArg);
+                  break;
+            }
+            break;
          case 256:   /* --help */
             printHelp();
             break;
@@ -3225,6 +3296,21 @@ void searchSetup(void) {
    if (params[P_CACHEMEM] < 0){
       if (5 * params[P_OFFSET] > 2 * params[P_PERIOD]) params[P_CACHEMEM] *= -1;
       else params[P_CACHEMEM] = 0;
+   }
+   
+   if (params[P_TABLEMODE] == TABLE_AUTO)
+      params[P_TABLEMODE] = (params[P_WIDTH] < TABLE_AUTO_WIDTH) ? TABLE_ORIGINAL : TABLE_COMPACT;
+
+   if (params[P_LOOKAHEAD] == LA_AUTO) {
+#if !defined(NOCACHE) && defined(QSIMPLE)
+      params[P_LOOKAHEAD] = LA_ORIGINAL;
+#elif !defined(NOCACHE)
+      params[P_LOOKAHEAD] = (params[P_CACHEMEM] != 0) ? LA_ORIGINAL : LA_CONTEXT;
+#elif defined(QSIMPLE) && 3*OFFSET == PERIOD
+      params[P_LOOKAHEAD] = LA_ORIGINAL;
+#else
+      params[P_LOOKAHEAD] = LA_CONTEXT;
+#endif
    }
    
    checkParams();  /* Exit if parameters are invalid */
