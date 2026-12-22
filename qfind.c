@@ -1401,6 +1401,8 @@ int depthFirst(node theNode, uint16_t howDeep, const uint16_t **pInd, int *pRema
    uint32_t currRow = startRow;
 
    invalidateAllLAContexts();   /* new node: forget all cached lookahead contexts */
+   long nodeDepth = 1;  /* Depth of theNode, for tracking the longest partial reached while deepening */
+   for (node y = theNode; y != 0; y = PARENT(y)) nodeDepth++;
    
    int i;
    for (i = currRow - 1; i >= 0; --i){
@@ -1495,6 +1497,19 @@ int depthFirst(node theNode, uint16_t howDeep, const uint16_t **pInd, int *pRema
 #endif
       invalidateLAContext((int)currRow);   /* entering a new node: its lookahead context must be rebuilt */
       
+      /* Deepening can reach further than the BFS queue (and if every branch
+      ** then dies, the search ends before the queue ever gets there). */
+      long currentDeepDepth = nodeDepth + (long)(currRow - startRow);
+      if (currentDeepDepth > atomic_load_explicit(&longest, memory_order_relaxed)) {
+         #pragma omp critical(printWhileDeepening)
+         {
+            if (currentDeepDepth > atomic_load_explicit(&longest, memory_order_relaxed)) {
+               if (params[P_LONGEST]) bufferPattern(theNode, pRows, startRow - 1, currRow - 1, 0);
+               atomic_store_explicit(&longest, (int)currentDeepDepth, memory_order_relaxed);
+            }
+         }
+      }
+
       /* Test for early exit conditions */
       if ( atomic_load_explicit(forceExit, memory_order_relaxed)
            || (   params[P_EARLYEXIT]

@@ -112,8 +112,8 @@ int nRowsInState;                /* Could be replaced with 2*period.  Should be 
 int period;
 int offset;
 int lastDeep = 0;
-int numFound = 0;       /* number of spaceships found so far */
-int longest = 0;        /* length of current longest partial result */
+int numFound = 0;          /* number of spaceships found so far */
+_Atomic int longest = 0;   /* length of current longest partial result */
 
 int aborting = 0;       /* A flag to indicate that we are stopping the search.
                         ** valid aborting values:
