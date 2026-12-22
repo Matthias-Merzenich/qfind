@@ -27,6 +27,14 @@
 //#define NOCACHE
 //#define FORCECACHE
 
+#if defined(_MSC_VER)
+   #define ALWAYS_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+   #define ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+   #define ALWAYS_INLINE inline
+#endif
+
 #if !defined(PERIOD) && !defined(OFFSET)
    #define PERIOD period
    #define OFFSET offset
@@ -275,6 +283,14 @@ void makePhases(void){
 }
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+   #define LIKELY(x)   __builtin_expect(!!(x), 1)
+   #define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+   #define LIKELY(x)   (x)
+   #define UNLIKELY(x) (x)
+#endif
+
 /* Pull out the inner lookahead loops so we can check params[P_TABLEMODE]   */
 /* once outside the loop.  getoffset2() can call makeRow(), so the compiler */
 /* won't hoist the check on its own.  Passing tableMode as a constant lets  */
@@ -283,29 +299,59 @@ static inline int hasNonEmptyBucket(const uint16_t *subtable, int targetRow, int
    switch (tableMode) {
       case TABLE_COMPACT:
          return BITSET(subtable, targetRow);
-      case TABLE_ORIGINAL:
+      case TABLE_BASIC:
          return subtable[targetRow + 1] != subtable[targetRow];
       default:
          return 0;
    }
 }
 
-static inline int lookAheadOriginalInner(const uint16_t *riStart23, int numRows23,
+/* Per-thread scratch buffers for lookAheadBasic() when using TABLE_FACTORED.
+** Factored mode has no pre-built full-row lists, so factoredRows() joins the
+** low and high half-tables into these buffers.  Non-factored modes return
+** direct pointers into gInd3 and ignore the buffer, so this returns NULL. */
+static _Thread_local uint16_t *basicDecodeBuf[5];
+
+static inline uint16_t *getBasicDecodeBuf(int slot) {
+   if (params[P_TABLEMODE] != TABLE_FACTORED)
+      return NULL;
+   if (UNLIKELY(!basicDecodeBuf[slot])) {
+      basicDecodeBuf[slot] = (uint16_t*)malloc(DECODE_CAP * sizeof(uint16_t));
+      if (!basicDecodeBuf[slot]) {
+         fprintf(stderr, "Error: out of memory allocating decode buffer\n");
+         exit(1);
+      }
+   }
+   return basicDecodeBuf[slot];
+}
+
+static inline int lookAheadBasicInner(const uint16_t *riStart23, int numRows23,
                                          const uint16_t *riStart22, int numRows22,
                                          int row13, int tableMode) {
    for (int ri23 = 0; ri23 < numRows23; ++ri23) {
       int row23 = riStart23[ri23];
-      const uint16_t *p = getoffset2(row13, row23);
-      for (int ri22 = 0; ri22 < numRows22; ++ri22) {
-         int row22 = riStart22[ri22];
-         if (hasNonEmptyBucket(p, row22, tableMode))
-            return 1;
+      if (tableMode == TABLE_FACTORED) {
+         uint32_t loBase;
+         uint32_t hiBase;
+         factoredBases(row13, row23, &loBase, &hiBase);
+         for (int ri22 = 0; ri22 < numRows22; ++ri22) {
+            if (factoredHasRowBase(loBase, hiBase, riStart22[ri22]))
+               return 1;
+         }
+      }
+      else {
+         const uint16_t *p = getoffset2(row13, row23);
+         for (int ri22 = 0; ri22 < numRows22; ++ri22) {
+            int row22 = riStart22[ri22];
+            if (hasNonEmptyBucket(p, row22, tableMode))
+               return 1;
+         }
       }
    }
    return 0;
 }
 
-static int lookAheadOriginal(row *pRows, int a, int pPhase){
+static int lookAheadBasic(row *pRows, int a, int pPhase){
    (void)pPhase;
    /* indices: first digit represents vertical offset,      */
    /*          second digit represents generational offset  */
@@ -313,19 +359,28 @@ static int lookAheadOriginal(row *pRows, int a, int pPhase){
    const uint16_t *riStart11, *riStart12, *riStart13, *riStart22, *riStart23;
    int numRows11, numRows12, numRows13, numRows22, numRows23;
    int row11, row12, row13;
+   uint64_t id11;
+   uint64_t id12;
+   uint64_t id13 = 0;
+   (void)id11;
+   (void)id12;
+   (void)id13;
 #ifndef NOCACHE
    int k;
 #endif
    
-   getoffsetcount(pRows[a - PERIOD - FWDOFF(pPhase)],
-                  pRows[a - FWDOFF(pPhase)],
-                  pRows[a], &riStart11, &numRows11);
+   
+   getoffsetcountWithId(pRows[a - PERIOD - FWDOFF(pPhase)],
+                        pRows[a - FWDOFF(pPhase)],
+                        pRows[a], &riStart11, &numRows11,
+                        getBasicDecodeBuf(0), &id11);
    if (!numRows11)
       return 0;
    
-   getoffsetcount(pRows[a - PERIOD - DOUBLEOFF(pPhase)],
-                  pRows[a - DOUBLEOFF(pPhase)],
-                  pRows[a - FWDOFF(pPhase)], &riStart12, &numRows12);
+   getoffsetcountWithId(pRows[a - PERIOD - DOUBLEOFF(pPhase)],
+                        pRows[a - DOUBLEOFF(pPhase)],
+                        pRows[a - FWDOFF(pPhase)], &riStart12, &numRows12,
+                        getBasicDecodeBuf(1), &id12);
    if (!numRows12)
       return 0;
    
@@ -338,7 +393,8 @@ static int lookAheadOriginal(row *pRows, int a, int pPhase){
       riStart13 = pRows + (a + PERIOD - TRIPLEOFF(pPhase));
       numRows13 = 1;
    #ifndef NOCACHE
-      k = getCacheKey(riStart11, riStart12, (const uint16_t*)(gcount + riStart13[0]),
+      id13 = (uint64_t)(uintptr_t)(gcount + riStart13[0]);
+      k = getCacheKey(id11, id12, id13,
          (pRows[a-DOUBLEOFF(pPhase)] << width) + pRows[a-TRIPLEOFF(pPhase)]);
    #endif
    }
@@ -350,13 +406,13 @@ static int lookAheadOriginal(row *pRows, int a, int pPhase){
    
 #if !defined(QSIMPLE) || 3*OFFSET < PERIOD
    {
-      getoffsetcount(pRows[a - PERIOD - TRIPLEOFF(pPhase)],
-                     pRows[a - TRIPLEOFF(pPhase)],
-                     pRows[a - DOUBLEOFF(pPhase)], &riStart13, &numRows13);
+      getoffsetcountWithId(pRows[a - PERIOD - TRIPLEOFF(pPhase)],
+                           pRows[a - TRIPLEOFF(pPhase)],
+                           pRows[a - DOUBLEOFF(pPhase)], &riStart13, &numRows13, getBasicDecodeBuf(2), &id13);
       if (!numRows13)
          return 0;
    #ifndef NOCACHE
-      k = getCacheKey(riStart11, riStart12, riStart13,
+      k = getCacheKey(id11, id12, id13,
          (pRows[a-DOUBLEOFF(pPhase)] << width) + pRows[a-TRIPLEOFF(pPhase)]);
    #endif
    }
@@ -372,18 +428,24 @@ static int lookAheadOriginal(row *pRows, int a, int pPhase){
       for (ri12 = 0; ri12 < numRows12; ++ri12){
          row12 = riStart12[ri12];
          getoffsetcount(pRows[a - DOUBLEOFF(pPhase)],
-                        row12, row11, &riStart22, &numRows22);
+                        row12, row11, &riStart22, &numRows22,
+                        getBasicDecodeBuf(3));
          if (!numRows22) continue;
          
          for (ri13 = 0; ri13 < numRows13; ++ri13){
             row13 = riStart13[ri13];
             getoffsetcount(pRows[a - TRIPLEOFF(pPhase)],
-                           row13, row12, &riStart23, &numRows23);
+                           row13, row12, &riStart23, &numRows23,
+                           getBasicDecodeBuf(4));
             if (!numRows23) continue;
             
-            int found = (params[P_TABLEMODE] == TABLE_COMPACT)
-               ? lookAheadOriginalInner(riStart23, numRows23, riStart22, numRows22, row13, TABLE_COMPACT)
-               : lookAheadOriginalInner(riStart23, numRows23, riStart22, numRows22, row13, TABLE_ORIGINAL);
+            int found;
+            if (params[P_TABLEMODE] == TABLE_FACTORED)
+               found = lookAheadBasicInner(riStart23, numRows23, riStart22, numRows22, row13, TABLE_FACTORED);
+            else if (params[P_TABLEMODE] == TABLE_COMPACT)
+               found = lookAheadBasicInner(riStart23, numRows23, riStart22, numRows22, row13, TABLE_COMPACT);
+            else
+               found = lookAheadBasicInner(riStart23, numRows23, riStart22, numRows22, row13, TABLE_BASIC);
             if (found) {
 #ifndef NOCACHE
                setCacheKey(k, 1);
@@ -399,14 +461,6 @@ static int lookAheadOriginal(row *pRows, int a, int pPhase){
    return 0;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-   #define LIKELY(x)   __builtin_expect(!!(x), 1)
-   #define UNLIKELY(x) __builtin_expect(!!(x), 0)
-#else
-   #define LIKELY(x)   (x)
-   #define UNLIKELY(x) (x)
-#endif
-
 /* Let f = FWDOFF(pPhase), d = DOUBLEOFF(pPhase), and t = TRIPLEOFF(pPhase). */
 /* Looking back 1, 2, and 3 generations from candidate row pRows[a]:         */
 /*                                                                           */
@@ -420,11 +474,13 @@ static int lookAheadOriginal(row *pRows, int a, int pPhase){
 /* Note: when t >= PERIOD, row13 is already known at pRows[a + PERIOD - t];   */
 /* Stage 0 saves it in singleRow13 and sets isSingleRow13 = 1 (c1 is unused). */
 typedef struct {
-   const uint16_t *subtable11; /* subtable(a1, a2); [cand] bucket lists S11 */
-   const uint16_t *rows12;     /* S12: direct pointer into subtable(b1, b2) */
-   const uint16_t *rows13;     /* S13: subtable(c1, c2) pointer, or &singleRow13 */
-   uint16_t **subtables22;     /* cached subtable(b2, row12) per row12 in rows12 (NULL = unset) */
-   uint16_t **subtables23;     /* cached subtable(c2, row13) per row13 in rows13 (NULL = unset) */
+   TableRef subtable11;        /* subtable(a1, a2) pointer or factored ref */
+   const uint16_t *rows12;     /* S12: direct pointer or decoded into decode12 */
+   const uint16_t *rows13;     /* S13: direct pointer, &singleRow13, or decode13 */
+   TableRef *subtables22;      /* cached subtable(b2, row12) per row12 in rows12 (0 = unset) */
+   TableRef *subtables23;      /* cached subtable(c2, row13) per row13 in rows13 (0 = unset) */
+   uint16_t *decode12;         /* decode buffer for rows12 (TABLE_FACTORED only) */
+   uint16_t *decode13;         /* decode buffer for rows13 (TABLE_FACTORED only) */
    int numRows12, numRows13;
    int capacity12, capacity13; /* allocated lengths of subtables22 and subtables23 */
    row a2, b1, b2, c1, c2;     /* parent rows used for Stage 1 / inner-loop lookups */
@@ -463,12 +519,16 @@ static inline LAContext *getLAContext(int rowIndex) {
    return &laContextList[rowIndex];
 }
 
+static void invalidateSplitLAContext(int rowIndex);
+static void invalidateAllSplitLAContexts(void);
+
 /* Mark the cached context for one pRows index (or all indices) as stale. */
 /* Inner arrays (subtables22, subtables23) stay allocated for reuse.      */
 static inline void invalidateLAContext(int rowIndex) {
    LAContext *context = getLAContext(rowIndex);
    context->isStage0Built = 0;
    context->isStage1Built = 0;
+   invalidateSplitLAContext(rowIndex);
 }
 
 static inline void invalidateAllLAContexts(void) {
@@ -476,6 +536,7 @@ static inline void invalidateAllLAContexts(void) {
       laContextList[i].isStage0Built = 0;
       laContextList[i].isStage1Built = 0;
    }
+   invalidateAllSplitLAContexts();
 }
 
 /* Stage 0: cache the candidate-independent parent rows and subtable11.  */
@@ -495,15 +556,28 @@ static void initLAContextStage0(LAContext *context, const row *pRows, int a, int
    else {
       context->c1 = pRows[a - PERIOD - TRIPLEOFF(pPhase)];
    }
-   context->subtable11 = getoffset2(a1, context->a2);
+   if (params[P_TABLEMODE] == TABLE_FACTORED)
+      context->subtable11 = (TableRef)factoredTableRef(a1, context->a2);
+   else
+      context->subtable11 = (TableRef)getoffset2(a1, context->a2);
    context->isStage0Built = 1;
 }
 
 /* Stage 1: populate rows12, rows13, and reset the lazy subtable22/23 caches. */
 /* Deferred until some candidate at index a actually has a non-empty S11.     */
 static void initLAContextStage1(LAContext *context) {
+
+   if (params[P_TABLEMODE] == TABLE_FACTORED && !context->decode12) {
+      context->decode12 = (uint16_t*)malloc(DECODE_CAP * sizeof(uint16_t));
+      context->decode13 = (uint16_t*)malloc(DECODE_CAP * sizeof(uint16_t));
+      if (!context->decode12 || !context->decode13) {
+         fprintf(stderr, "Error: out of memory allocating lookahead decode buffers\n");
+         exit(1);
+      }
+   }
+
    getoffsetcount(context->b1, context->b2, context->a2,
-                  &context->rows12, &context->numRows12);
+                  &context->rows12, &context->numRows12, context->decode12);
    if (!context->numRows12) {
       context->numRows13 = 0;
       context->isStage1Built = 1;
@@ -516,7 +590,7 @@ static void initLAContextStage1(LAContext *context) {
    }
    else {
       getoffsetcount(context->c1, context->c2, context->b2,
-                     &context->rows13, &context->numRows13);
+                     &context->rows13, &context->numRows13, context->decode13);
       if (!context->numRows13) {
          context->isStage1Built = 1;
          return;
@@ -525,7 +599,7 @@ static void initLAContextStage1(LAContext *context) {
 
    if (context->numRows12 > context->capacity12) {
       context->capacity12 = 2 * context->numRows12;
-      uint16_t **newSubtables22 = (uint16_t **)realloc(
+      TableRef *newSubtables22 = (TableRef *)realloc(
          context->subtables22, (size_t)context->capacity12 * sizeof(*newSubtables22));
       if (!newSubtables22) {
          fprintf(stderr, "Error: out of memory allocating lookahead subtables22\n");
@@ -535,7 +609,7 @@ static void initLAContextStage1(LAContext *context) {
    }
    if (context->numRows13 > context->capacity13) {
       context->capacity13 = 2 * context->numRows13;
-      uint16_t **newSubtables23 = (uint16_t **)realloc(
+      TableRef *newSubtables23 = (TableRef *)realloc(
          context->subtables23, (size_t)context->capacity13 * sizeof(*newSubtables23));
       if (!newSubtables23) {
          fprintf(stderr, "Error: out of memory allocating lookahead subtables23\n");
@@ -575,38 +649,76 @@ static void growLASlices22(int requiredCount) {
    laSliceCapacity22 = newCapacity;
 }
 
+static _Thread_local uint16_t *ctxDecode11;
+static _Thread_local uint16_t *ctxDecode22;
+static _Thread_local uint16_t *ctxDecode23;
+
 static inline int lookAheadContextInner(row row13, const uint16_t *rows23, int numRows23,
-                                        int numSlices22, int tableMode) {
+                                        int numSlices22, int tableMode, int useHalf) {
    for (int index23 = 0; index23 < numRows23; ++index23) {
-      const uint16_t *subtable33 = getoffset2(row13, rows23[index23]);
-      for (int sliceIndex = 0; sliceIndex < numSlices22; ++sliceIndex) {
-         const uint16_t *sliceRows = laSlices22[sliceIndex];
-         const int sliceLength = laSliceLengths22[sliceIndex];
-         for (int entryIndex = 0; entryIndex < sliceLength; ++entryIndex) {
-            if (hasNonEmptyBucket(subtable33, sliceRows[entryIndex], tableMode))
-               return 1;
+      if (useHalf) {
+         uint32_t loBase;
+         uint32_t hiBase;
+         factoredBases(row13, rows23[index23], &loBase, &hiBase);
+         for (int sliceIndex = 0; sliceIndex < numSlices22; ++sliceIndex) {
+            const uint16_t *sliceRows = laSlices22[sliceIndex];
+            const int sliceLength = laSliceLengths22[sliceIndex];
+            for (int entryIndex = 0; entryIndex < sliceLength; ++entryIndex) {
+               if (factoredHasRowBase(loBase, hiBase, sliceRows[entryIndex]))
+                  return 1;
+            }
+         }
+      }
+      else {
+         const uint16_t *subtable33 = getoffset2(row13, rows23[index23]);
+         for (int sliceIndex = 0; sliceIndex < numSlices22; ++sliceIndex) {
+            const uint16_t *sliceRows = laSlices22[sliceIndex];
+            const int sliceLength = laSliceLengths22[sliceIndex];
+            for (int entryIndex = 0; entryIndex < sliceLength; ++entryIndex) {
+               if (hasNonEmptyBucket(subtable33, sliceRows[entryIndex], tableMode))
+                  return 1;
+            }
          }
       }
    }
    return 0;
 }
 
-static int lookAheadWithContext(row *pRows, int a, int pPhase) {
+/* Pull out the context lookahead body so tableMode and useHalf can be passed as
+** compile-time constants from lookAheadWithContext().  Because getoffset2() can
+** call makeRow(), the compiler won't hoist global mode checks out of the loops on
+** its own; ALWAYS_INLINE specializes each combination without duplicating code. */
+static ALWAYS_INLINE int lookAheadWithContextT(row *pRows, int a, int pPhase, 
+                                               const int tableMode, const int useHalf) {
 #ifndef QSIMPLE
    /* When TRIPLEOFF(pPhase) == PERIOD, row13 is pRows[a] (the candidate itself) */
    /* rather than a fixed ancestor row, so it cannot be cached across siblings. */
    if (TRIPLEOFF(pPhase) == PERIOD)
-      return lookAheadOriginal(pRows, a, pPhase);
+      return lookAheadBasic(pRows, a, pPhase);
 #elif 3*OFFSET == PERIOD
-   return lookAheadOriginal(pRows, a, pPhase);
+   return lookAheadBasic(pRows, a, pPhase);
 #endif
 
    LAContext *context = getLAContext(a);
    if (UNLIKELY(!context->isStage0Built))
       initLAContextStage0(context, pRows, a, pPhase);
 
+   if (tableMode == TABLE_FACTORED && UNLIKELY(!ctxDecode11)) {
+      ctxDecode11 = (uint16_t*)malloc(DECODE_CAP * sizeof(uint16_t));
+      ctxDecode22 = (uint16_t*)malloc(DECODE_CAP * sizeof(uint16_t));
+      ctxDecode23 = (uint16_t*)malloc(DECODE_CAP * sizeof(uint16_t));
+      if (!ctxDecode11 || !ctxDecode22 || !ctxDecode23) {
+         fprintf(stderr, "Error: out of memory allocating context decode buffers\n");
+         exit(1);
+      }
+   }
+
    int numRows11;
-   const uint16_t *rows11 = getSubtableSlice(context->subtable11, pRows[a], &numRows11);
+   const uint16_t *rows11;
+   if (tableMode == TABLE_FACTORED)
+      rows11 = factoredRows((uint32_t)context->subtable11, pRows[a], &numRows11, ctxDecode11);
+   else
+      rows11 = getSubtableSlice((const uint16_t *)context->subtable11, pRows[a], &numRows11);
    if (!numRows11)
       return 0;
 
@@ -620,15 +732,28 @@ static int lookAheadWithContext(row *pRows, int a, int pPhase) {
 
    for (int index12 = 0; index12 < context->numRows12; ++index12) {
       const row row12 = context->rows12[index12];
-      const uint16_t *subtable22 = context->subtables22[index12];
-      if (!subtable22)
-         subtable22 = context->subtables22[index12] = getoffset2(context->b2, row12);
+      TableRef subtable22 = context->subtables22[index12];
+      if (!subtable22) {
+         subtable22 = (tableMode == TABLE_FACTORED)
+            ? (TableRef)factoredTableRef(context->b2, row12)
+            : (TableRef)getoffset2(context->b2, row12);
+         context->subtables22[index12] = subtable22;
+      }
 
-      /* Collect all non-empty S22(row12, row11) slices for row11 in rows11 */
+      /* Collect all non-empty S22(row12, row11) slices for row11 in rows11.
+      ** In factored mode, slices of one table are disjoint (at most 2^width
+      ** entries total), so they pack sequentially into ctxDecode22. */
       int numSlices22 = 0;
+      long used = 0;
       for (int index11 = 0; index11 < numRows11; ++index11) {
          int sliceLength;
-         const uint16_t *sliceRows = getSubtableSlice(subtable22, rows11[index11], &sliceLength);
+         const uint16_t *sliceRows;
+         if (tableMode == TABLE_FACTORED) {
+            sliceRows = factoredRows((uint32_t)subtable22, rows11[index11], &sliceLength, ctxDecode22 + used);
+            used += sliceLength;
+         } else {
+            sliceRows = getSubtableSlice((const uint16_t *)subtable22, rows11[index11], &sliceLength);
+         }
          if (!sliceLength)
             continue;
          laSlices22[numSlices22] = sliceRows;
@@ -640,39 +765,334 @@ static int lookAheadWithContext(row *pRows, int a, int pPhase) {
 
       for (int index13 = 0; index13 < context->numRows13; ++index13) {
          const row row13 = context->rows13[index13];
-         const uint16_t *subtable23 = context->subtables23[index13];
-         if (!subtable23)
-            subtable23 = context->subtables23[index13] = getoffset2(context->c2, row13);
+         TableRef subtable23 = context->subtables23[index13];
+         if (!subtable23) {
+            subtable23 = (tableMode == TABLE_FACTORED)
+               ? (TableRef)factoredTableRef(context->c2, row13)
+               : (TableRef)getoffset2(context->c2, row13);
+            context->subtables23[index13] = subtable23;
+         }
 
          int numRows23;
-         const uint16_t *rows23 = getSubtableSlice(subtable23, row12, &numRows23);
+         const uint16_t *rows23;
+         if (tableMode == TABLE_FACTORED)
+            rows23 = factoredRows((uint32_t)subtable23, row12, &numRows23, ctxDecode23);
+         else
+            rows23 = getSubtableSlice((const uint16_t *)subtable23, row12, &numRows23);
          if (!numRows23)
             continue;
 
-         int found = (params[P_TABLEMODE] == TABLE_COMPACT)
-            ? lookAheadContextInner(row13, rows23, numRows23, numSlices22, TABLE_COMPACT)
-            : lookAheadContextInner(row13, rows23, numRows23, numSlices22, TABLE_ORIGINAL);
-         if (found)
+         if (lookAheadContextInner(row13, rows23, numRows23, numSlices22, tableMode, useHalf))
             return 1;
       }
    }
    return 0;
 }
 
+static int lookAheadWithContext(row *pRows, int a, int pPhase) {
+   if (params[P_TABLEMODE] == TABLE_FACTORED)
+      return lookAheadWithContextT(pRows, a, pPhase, TABLE_FACTORED, 1);
+   if (params[P_TABLEMODE] == TABLE_COMPACT)
+      return useFactoredInner
+         ? lookAheadWithContextT(pRows, a, pPhase, TABLE_COMPACT, 1)
+         : lookAheadWithContextT(pRows, a, pPhase, TABLE_COMPACT, 0);
+   return useFactoredInner
+      ? lookAheadWithContextT(pRows, a, pPhase, TABLE_BASIC, 1)
+      : lookAheadWithContextT(pRows, a, pPhase, TABLE_BASIC, 0);
+}
+
+/* ========================================================================== *
+** Split lookahead (--lookahead split)
+**
+** A full 3-generation cone (row11, row12, row13, row22, row23, row33) exists
+** iff for some choice of the 2 overlap bits of all six rows, a low-half cone
+** AND a high-half cone exist with those overlap bits.  For a given half of
+** row11, the 1024-bit set of valid 10-bit overlap vectors for the other five
+** rows depends only on half-rows and is memoized per thread in splitCache[].
+** ========================================================================== */
+#define OVERLAP_SET_WORDS 16   /* 1024 overlap vectors = 16 x 64 bits */
+
+typedef struct {
+   _Bool isBuilt;                       /* data below valid for the current parent */
+   int lowA, highA;                     /* half-table pair index of (a1, a2)       */
+   uint64_t contextLow, contextHigh;    /* half-row context keys (excluding row11) */
+   int b2Low, c2Low, b2High, c2High;    /* halves of b2 and c2                     */
+   uint8_t list12Low[256], list12High[256], list13Low[256], list13High[256];
+   int len12Low, len12High, len13Low, len13High;
+} SplitLAContext;
+
+static _Thread_local SplitLAContext **splitLAContextList;
+static _Thread_local int splitLAContextCapacity;
+
+static inline SplitLAContext *getSplitLAContext(int rowIndex) {
+   if (UNLIKELY(rowIndex >= splitLAContextCapacity)) {
+      int newCapacity = splitLAContextCapacity ? splitLAContextCapacity : 64;
+      while (newCapacity <= rowIndex) newCapacity *= 2;
+      SplitLAContext **newList = (SplitLAContext**)realloc(
+         splitLAContextList, (size_t)newCapacity * sizeof(*newList));
+      if (!newList) {
+         fprintf(stderr, "Error: out of memory allocating split lookahead contexts\n");
+         exit(1);
+      }
+      splitLAContextList = newList;
+      for (int i = splitLAContextCapacity; i < newCapacity; ++i) {
+         splitLAContextList[i] = (SplitLAContext*)calloc(1, sizeof(SplitLAContext));
+         if (!splitLAContextList[i]) {
+            fprintf(stderr, "Error: out of memory allocating split lookahead context\n");
+            exit(1);
+         }
+      }
+      splitLAContextCapacity = newCapacity;
+   }
+   return splitLAContextList[rowIndex];
+}
+
+/* Copy all rows of one half-table bucket (every overlap group) into out[]. */
+static inline int copyHalfBucket(const uint8_t *rowsBase, const uint16_t *offsets,
+                                 int result, uint8_t *out) {
+   const int start = offsets[result << 2];
+   const int end = offsets[(result << 2) + 4];
+   for (int i = start; i < end; i++) out[i - start] = rowsBase[i];
+   return end - start;
+}
+#define LOW_BUCKET(pair, result, out) \
+   copyHalfBucket(lowHalfRows + ((size_t)(pair) << LOW_HALF_BITS), \
+                  lowHalfOffsets + (size_t)(pair) * LOW_OFFSETS_PER_PAIR, (result), (out))
+#define HIGH_BUCKET(pair, result, out) \
+   copyHalfBucket(highHalfRows + ((size_t)(pair) << HIGH_HALF_BITS), \
+                  highHalfOffsets + (size_t)(pair) * HIGH_OFFSETS_PER_PAIR, (result), (out))
+
+static void buildSplitLAContext(SplitLAContext *context, const row *pRows, int a, int pPhase) {
+   (void)pPhase;
+   const _Bool known13 = (TRIPLEOFF(pPhase) >= PERIOD);
+   const int a1 = pRows[a - PERIOD - FWDOFF(pPhase)];
+   const int a2 = pRows[a - FWDOFF(pPhase)];
+   const int b1 = pRows[a - PERIOD - DOUBLEOFF(pPhase)];
+   const int b2 = pRows[a - DOUBLEOFF(pPhase)];
+   const int c2 = pRows[a - TRIPLEOFF(pPhase)];
+   const int c1 = known13 ? pRows[a + PERIOD - TRIPLEOFF(pPhase)]
+                          : pRows[a - PERIOD - TRIPLEOFF(pPhase)];
+   const int lb = LOW_HALF_BITS;
+   const int hb = HIGH_HALF_BITS;
+   const int hs = HIGH_HALF_SHIFT;
+   const int lr = LOW_RESULT_BITS;
+   const int hr = HIGH_RESULT_BITS;
+   const int lm = (1 << lb) - 1;
+   const int rm = LOW_RESULT_MASK;
+   context->lowA  = ((a1 & lm) << lb) | (a2 & lm);
+   context->highA = ((a1 >> hs) << hb) | (a2 >> hs);
+   context->b2Low = b2 & lm;
+   context->c2Low = c2 & lm;
+   context->b2High = b2 >> hs;
+   context->c2High = c2 >> hs;
+   /* The half cone depends only on these half-rows (plus row11's half): known13,
+   ** b1, b2, a2's result bits, c1, c2.  At most 6*8 + 7 + 1 = 56 bits. */
+   {
+      uint64_t key = (uint64_t)known13;
+      key = (key << lb) | (b1 & lm);  key = (key << lb) | (b2 & lm);  key = (key << lr) | (a2 & rm);
+      key = (key << lb) | (c1 & lm);  key = (key << lb) | (c2 & lm);
+      context->contextLow = key;
+      key = (uint64_t)known13;
+      key = (key << hb) | (b1 >> hs); key = (key << hb) | (b2 >> hs); key = (key << hr) | (a2 >> lr);
+      key = (key << hb) | (c1 >> hs); key = (key << hb) | (c2 >> hs);
+      context->contextHigh = key;
+   }
+   /* row12: evolve(b1, b2, row12) = a2 */
+   context->len12Low  = LOW_BUCKET(((b1 & lm) << lb) | (b2 & lm), a2 & rm, context->list12Low);
+   context->len12High = HIGH_BUCKET(((b1 >> hs) << hb) | (b2 >> hs), a2 >> lr, context->list12High);
+   /* row13: evolve(c1, c2, row13) = b2, or the known row c1 */
+   if (known13) {
+      context->list13Low[0] = (uint8_t)(c1 & lm);
+      context->len13Low = 1;
+      context->list13High[0] = (uint8_t)(c1 >> hs);
+      context->len13High = 1;
+   } else {
+      context->len13Low  = LOW_BUCKET(((c1 & lm) << lb) | (c2 & lm), b2 & rm, context->list13Low);
+      context->len13High = HIGH_BUCKET(((c1 >> hs) << hb) | (c2 >> hs), b2 >> lr, context->list13High);
+   }
+   context->isBuilt = 1;
+}
+
+/* Overlap-vector set of the half cone for a fixed half of row11.  `isHigh`
+** selects the half: low halves have their overlap in the top two bits
+** (x >> HIGH_HALF_SHIFT) and result bits in the low LOW_RESULT_BITS bits; high
+** halves have the overlap in the bottom two bits (x & 3) and result bits above
+** it (x >> 1).
+**
+** Each of the 5 rows (row12, row13, row22, row23, row33) has a 2-bit overlap,
+** forming a 10-bit index into the 1024-bit overlapSet[16] bitset:
+**   word index (0..15)  = (overlap12 << 2) | overlap13
+**   bit index  (0..63)  = (overlap22 << 4) | (overlap23 << 2) | overlap33
+** Compiled once per half via ALWAYS_INLINE (isHigh is a compile-time constant). */
+static ALWAYS_INLINE
+void computeSplitHalfSetT(const SplitLAContext *context, int row11Half,
+                          uint64_t *overlapSet, const int isHigh) {
+   const int hs = HIGH_HALF_SHIFT;
+   const int halfBits = isHigh ? HIGH_HALF_BITS : LOW_HALF_BITS;
+   const int resultMask = LOW_RESULT_MASK;
+   const int resultBits = isHigh ? HIGH_RESULT_BITS : LOW_RESULT_BITS;
+   const uint8_t *masks = isHigh ? highHalfMasks : lowHalfMasks;
+   const uint8_t *rowsAll = isHigh ? highHalfRows : lowHalfRows;
+   const uint16_t *offsetsAll = isHigh ? highHalfOffsets : lowHalfOffsets;
+   const size_t offsetsPerPair = isHigh ? HIGH_OFFSETS_PER_PAIR : LOW_OFFSETS_PER_PAIR;
+   const uint8_t *list12 = isHigh ? context->list12High : context->list12Low;
+   const uint8_t *list13 = isHigh ? context->list13High : context->list13Low;
+   const int len12 = isHigh ? context->len12High : context->len12Low;
+   const int len13 = isHigh ? context->len13High : context->len13Low;
+   const int b2 = isHigh ? context->b2High : context->b2Low;
+   const int c2 = isHigh ? context->c2High : context->c2Low;
+   #define OVERLAP(x) (isHigh ? ((x) & 3) : ((x) >> hs))
+   #define RESULT(x)  (isHigh ? ((x) >> 1) : ((x) & resultMask))
+   /* All rows of half-table bucket (pair, result): rows[start .. end-1] */
+   #define HALF_BUCKET(pair, result, rowsOut, lenOut) do { \
+      const uint16_t *bucketOff = offsetsAll + (size_t)(pair) * offsetsPerPair + ((result) << 2); \
+      rowsOut = rowsAll + ((size_t)(pair) << halfBits) + bucketOff[0]; \
+      lenOut = bucketOff[4] - bucketOff[0]; \
+   } while (0)
+   uint8_t result22[256], shift22[256];
+   for (int word = 0; word < OVERLAP_SET_WORDS; word++) overlapSet[word] = 0;
+   const int res11 = RESULT(row11Half);
+   for (int index12 = 0; index12 < len12; index12++) {
+      const int row12Half = list12[index12];
+      /* row22: evolve(b2, row12, row22) = row11 */
+      const uint8_t *list22;
+      int len22;
+      HALF_BUCKET((b2 << halfBits) | row12Half, res11, list22, len22);
+      if (!len22) continue;
+      for (int i = 0; i < len22; i++) {
+         result22[i] = (uint8_t)RESULT(list22[i]);
+         shift22[i] = (uint8_t)(OVERLAP(list22[i]) << 4);
+      }
+      const int res12 = RESULT(row12Half);
+      const int overlap12 = OVERLAP(row12Half) << 2;
+      for (int index13 = 0; index13 < len13; index13++) {
+         const int row13Half = list13[index13];
+         /* row23: evolve(c2, row13, row23) = row12 */
+         const uint8_t *list23;
+         int len23;
+         HALF_BUCKET((c2 << halfBits) | row13Half, res12, list23, len23);
+         if (!len23) continue;
+         uint64_t accum = 0;
+         const uint8_t *maskRow = masks + ((size_t)(row13Half << halfBits) << resultBits);
+         for (int index23 = 0; index23 < len23; index23++) {
+            const int row23Half = list23[index23];
+            /* row33: evolve(row13, row23, row33) = row22; the mask lists its overlaps */
+            const uint8_t *mask33 = maskRow + ((size_t)row23Half << resultBits);
+            const int shift23 = OVERLAP(row23Half) << 2;
+            for (int index22 = 0; index22 < len22; index22++)
+               accum |= (uint64_t)mask33[result22[index22]] << (shift22[index22] | shift23);
+         }
+         overlapSet[overlap12 | OVERLAP(row13Half)] |= accum;
+      }
+   }
+   #undef OVERLAP
+   #undef RESULT
+   #undef HALF_BUCKET
+}
+
+static void computeSplitHalfSet(const SplitLAContext *context, int isHigh,
+                                int row11Half, uint64_t *overlapSet) {
+   if (isHigh) computeSplitHalfSetT(context, row11Half, overlapSet, 1);
+   else        computeSplitHalfSetT(context, row11Half, overlapSet, 0);
+}
+
+/* Per-thread direct-mapped cache of half-cone sets, keyed by (context, row11 half). */
+#define SPLIT_CACHE_BITS 16
+typedef struct { uint64_t key; uint64_t overlapSet[OVERLAP_SET_WORDS]; } SplitCacheEntry;
+static _Thread_local SplitCacheEntry *splitCache[2];
+
+static inline const uint64_t *getSplitHalfSet(SplitLAContext *context, int isHigh, int row11Half) {
+   if (UNLIKELY(!splitCache[isHigh])) {
+      splitCache[isHigh] = (SplitCacheEntry*)malloc(sizeof(SplitCacheEntry) << SPLIT_CACHE_BITS);
+      if (!splitCache[isHigh]) {
+         fprintf(stderr, "Error: out of memory allocating split lookahead cache\n");
+         exit(1);
+      }
+      /* contextLow/contextHigh use at most 40 bits (<< 8 gives 48 bits), so
+      ** ~(uint64_t)0 is never a valid key and serves as the empty sentinel. */
+      for (size_t i = 0; i < ((size_t)1 << SPLIT_CACHE_BITS); i++)
+         splitCache[isHigh][i].key = ~(uint64_t)0;
+   }
+   const uint64_t key = ((isHigh ? context->contextHigh : context->contextLow) << 8) | (uint64_t)row11Half;
+   /* 0x9E3779B97F4A7C15ULL = floor(2^64 / phi), Knuth's golden-ratio
+   ** multiplicative hash constant, mixing key bits into the upper index bits. */
+   uint64_t hash = key * 0x9E3779B97F4A7C15ULL;
+   SplitCacheEntry *entry = &splitCache[isHigh][hash >> (64 - SPLIT_CACHE_BITS)];
+   if (entry->key != key) {
+      computeSplitHalfSet(context, isHigh, row11Half, entry->overlapSet);
+      entry->key = key;
+   }
+   return entry->overlapSet;
+}
+
+static void invalidateSplitLAContext(int rowIndex) {
+   if (rowIndex < splitLAContextCapacity)
+      splitLAContextList[rowIndex]->isBuilt = 0;
+}
+
+static void invalidateAllSplitLAContexts(void) {
+   for (int i = 0; i < splitLAContextCapacity; ++i)
+      splitLAContextList[i]->isBuilt = 0;
+}
+
+static int lookAheadSplit(row *pRows, int a, int pPhase) {
+#ifndef QSIMPLE
+   if (TRIPLEOFF(pPhase) == PERIOD) return lookAheadBasic(pRows, a, pPhase);
+#elif 3*OFFSET == PERIOD
+   return lookAheadBasic(pRows, a, pPhase);
+#endif
+   SplitLAContext *context = getSplitLAContext(a);
+   if (UNLIKELY(!context->isBuilt)) buildSplitLAContext(context, pRows, a, pPhase);
+   const int candidate = pRows[a];
+   const int candLow = candidate & LOW_RESULT_MASK;
+   const int candHigh = candidate >> LOW_RESULT_BITS;
+   /* row11: evolve(a1, a2, row11) = candidate; overlaps that both halves allow */
+   int commonOverlaps = lowHalfMasks[((size_t)context->lowA << LOW_RESULT_BITS) | candLow]
+                      & highHalfMasks[((size_t)context->highA << HIGH_RESULT_BITS) | candHigh];
+   if (!commonOverlaps) return 0;
+   const uint16_t *offsetsLow = lowHalfOffsets + (size_t)context->lowA * LOW_OFFSETS_PER_PAIR + (candLow << 2);
+   const uint16_t *offsetsHigh = highHalfOffsets + (size_t)context->highA * HIGH_OFFSETS_PER_PAIR + (candHigh << 2);
+   const uint8_t *rowsLow = lowHalfRows + ((size_t)context->lowA << LOW_HALF_BITS);
+   const uint8_t *rowsHigh = highHalfRows + ((size_t)context->highA << HIGH_HALF_BITS);
+   for (int overlap11 = 0; overlap11 < 4; overlap11++) {
+      if (!((commonOverlaps >> overlap11) & 1)) continue;
+      uint64_t unionLow[OVERLAP_SET_WORDS] = {0};
+      uint64_t unionHigh[OVERLAP_SET_WORDS] = {0};
+      for (int i = offsetsLow[overlap11]; i < offsetsLow[overlap11 + 1]; i++) {
+         const uint64_t *halfSet = getSplitHalfSet(context, 0, rowsLow[i]);
+         for (int word = 0; word < OVERLAP_SET_WORDS; word++) unionLow[word] |= halfSet[word];
+      }
+      for (int i = offsetsHigh[overlap11]; i < offsetsHigh[overlap11 + 1]; i++) {
+         const uint64_t *halfSet = getSplitHalfSet(context, 1, rowsHigh[i]);
+         for (int word = 0; word < OVERLAP_SET_WORDS; word++) unionHigh[word] |= halfSet[word];
+      }
+      uint64_t anyMatch = 0;
+      for (int word = 0; word < OVERLAP_SET_WORDS; word++) anyMatch |= unionLow[word] & unionHigh[word];
+      if (anyMatch) return 1;
+   }
+   return 0;
+}
+
 int lookAhead(row *pRows, int a, int pPhase){
-   if (params[P_LOOKAHEAD] == LA_ORIGINAL)
-      return lookAheadOriginal(pRows, a, PPHASE_ARG);
+   if (params[P_LOOKAHEAD] == LA_BASIC)
+      return lookAheadBasic(pRows, a, PPHASE_ARG);
    #ifdef LA_VERIFY
    {
-      int ctxResult = lookAheadWithContext(pRows, a, PPHASE_ARG);
-      int origResult = lookAheadOriginal(pRows, a, PPHASE_ARG);
-      if (ctxResult != origResult) {
-         fprintf(stderr, "LOOKAHEAD MISMATCH context=%d original=%d\n", ctxResult, origResult);
+      int newResult = (params[P_LOOKAHEAD] == LA_SPLIT)
+         ? lookAheadSplit(pRows, a, PPHASE_ARG)
+         : lookAheadWithContext(pRows, a, PPHASE_ARG);
+      int basicResult = lookAheadBasic(pRows, a, PPHASE_ARG);
+      if (newResult != basicResult) {
+         fprintf(stderr, "LOOKAHEAD MISMATCH method=%s new=%d basic=%d\n",
+                 params[P_LOOKAHEAD] == LA_SPLIT ? "split" : "context",
+                 newResult, basicResult);
          abort();
       }
-      return ctxResult;
+      return newResult;
    }
    #else
+   if (params[P_LOOKAHEAD] == LA_SPLIT)
+      return lookAheadSplit(pRows, a, PPHASE_ARG);
    return lookAheadWithContext(pRows, a, PPHASE_ARG);
    #endif
 }
@@ -797,6 +1217,37 @@ int subperiodic(node x, row *pRows, int nodeRow, uint32_t lastRow){
 
 #endif
 
+/* One decode buffer per pRows[] index (depth) so candidate lists survive
+** while deeper rows are explored in depthFirst().  Only allocated when
+** TABLE_FACTORED is active; non-factored modes return direct gInd3 pointers. */
+static _Thread_local uint16_t **depthDecodeBufs;
+static _Thread_local int depthDecodeCap;
+
+static uint16_t *getDepthDecodeBuf(int rowIndex) {
+   if (params[P_TABLEMODE] != TABLE_FACTORED)
+      return NULL;
+   if (UNLIKELY(rowIndex >= depthDecodeCap)) {
+      int ncap = depthDecodeCap ? depthDecodeCap : 64;
+      while (ncap <= rowIndex) ncap *= 2;
+      uint16_t **newBufs = (uint16_t**)realloc(depthDecodeBufs, (size_t)ncap * sizeof(*newBufs));
+      if (!newBufs) {
+         fprintf(stderr, "Error: out of memory allocating depth decode buffers\n");
+         exit(1);
+      }
+      memset(newBufs + depthDecodeCap, 0, (size_t)(ncap - depthDecodeCap) * sizeof(*newBufs));
+      depthDecodeBufs = newBufs;
+      depthDecodeCap = ncap;
+   }
+   if (!depthDecodeBufs[rowIndex]) {
+      depthDecodeBufs[rowIndex] = (uint16_t*)malloc(DECODE_CAP * sizeof(uint16_t));
+      if (!depthDecodeBufs[rowIndex]) {
+         fprintf(stderr, "Error: out of memory allocating depth decode buffer\n");
+         exit(1);
+      }
+   }
+   return depthDecodeBufs[rowIndex];
+}
+
 /* 
 ** process() dequeues the node at the head of the queue and enqueues any valid
 ** child nodes.  Spaceships are detected by a call to terminal().
@@ -826,7 +1277,8 @@ void process(node theNode)
                    pRows[currRow - PERIOD],
                    pRows[currRow - PERIOD + BACKOFF(pPhase)],
                    &riStart,
-                   &numRows );
+                   &numRows,
+                   getDepthDecodeBuf(currRow) );
    
    /* we just ran dequeue() which changed DeepQHead so */
    /* we need to look at the previous head location    */
@@ -925,7 +1377,8 @@ int reloadDepthFirst(uint16_t startRow, int pPhase, uint16_t howDeep, row *pRows
                       pRowsGen[currRow - PERIOD],
                       pRowsGen[currRow - PERIOD + BACKOFF(pPhase)],
                       &(pIndGen[currRow]),
-                      &(pRemainGen[currRow]) );
+                      &(pRemainGen[currRow]),
+                      getDepthDecodeBuf(currRow) );
       
       pIndGen[currRow] += pRemainGen[currRow];
       
@@ -1011,7 +1464,8 @@ int depthFirst(node theNode, uint16_t howDeep, const uint16_t **pInd, int *pRema
                    pRows[currRow - PERIOD],
                    pRows[currRow - PERIOD + BACKOFF(pPhase)],
                    &(pInd[currRow]),
-                   &(pRemain[currRow]) );
+                   &(pRemain[currRow]),
+                   getDepthDecodeBuf(currRow) );
    pInd[currRow] += pRemain[currRow];
    
    int earlyExit = MIN(params[P_NUMTHREADS], (int) (qTail - qHead)/4);
@@ -1089,10 +1543,12 @@ int depthFirst(node theNode, uint16_t howDeep, const uint16_t **pInd, int *pRema
       }
       
       /* Get the list of successor rows based on the newly added row */
-      getoffsetcount(pRows[currRow - 2 * PERIOD],
-                     pRows[currRow - PERIOD],
-                     pRows[currRow - PERIOD + BACKOFF(pPhase)],
-                     &(pInd[currRow]), &(pRemain[currRow]));
+      getoffsetcount( pRows[currRow - 2 * PERIOD],
+                      pRows[currRow - PERIOD],
+                      pRows[currRow - PERIOD + BACKOFF(pPhase)],
+                      &(pInd[currRow]),
+                      &(pRemain[currRow]),
+                      getDepthDecodeBuf(currRow) );
       pInd[currRow] += pRemain[currRow];
    }
 }

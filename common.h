@@ -81,13 +81,17 @@
 #define NUM_PARAMS 26U
 
 #define TABLE_AUTO -1
-#define TABLE_ORIGINAL 0
+#define TABLE_BASIC 0
 #define TABLE_COMPACT 1
-#define TABLE_AUTO_WIDTH 7
+#define TABLE_FACTORED 2
+#define TABLE_COMPACT_AUTO_WIDTH 7
+#define TABLE_FACTORED_AUTO_WIDTH 11
 
 #define LA_AUTO -1
-#define LA_ORIGINAL 0
+#define LA_BASIC 0
 #define LA_CONTEXT 1
+#define LA_SPLIT 2
+#define SPLIT_AUTO_WIDTH 11
 
 #define SYM_UNDEF 0
 #define SYM_ASYM 1
@@ -150,7 +154,7 @@ uint32_t deepQHead, deepQTail, oldDeepQHead;
 #ifndef NOCACHE
 long long cachesize;
 typedef struct {
-   const uint16_t *p1, *p2, *p3;
+   uint64_t id1, id2, id3;   /* identities of list11, list12, list13 */
    int abn, r;
 } cacheentry;
 
@@ -567,6 +571,7 @@ void sortRows(uint16_t *theRow, uint32_t totalRows) {
 /* number of 16-bit words needed to store one bit for each possible row */
 #define MASKWORDS ((((1<<width) + 63) >> 6) << 2)
 #define PREWORDS (MASKWORDS >> 2)
+#define DECODE_CAP ((1 << width) + 8)
 #define HEADERWORDS (MASKWORDS + PREWORDS)
 #define BITSET(m, r) (((m)[(r) >> 4] >> ((r) & 15)) & 1)
 
@@ -602,7 +607,7 @@ static inline int tabFind(const uint16_t *t, int r, int *start) {
 /* Given subtable t and row r, return a pointer to bucket r's entries */
 /* and store the number of entries in *count.                         */
 static inline const uint16_t *getSubtableSlice(const uint16_t *subtable, int targetRow, int *count) {
-   if (params[P_TABLEMODE] == TABLE_ORIGINAL) {
+   if (params[P_TABLEMODE] == TABLE_BASIC) {
       uint16_t start = subtable[targetRow];
       *count = subtable[targetRow + 1] - start;
       return subtable + start;
@@ -615,6 +620,98 @@ static inline const uint16_t *getSubtableSlice(const uint16_t *subtable, int tar
 /* total size in words of a stored table */
 static inline int tableWords(const uint16_t *t) {
    return params[P_TABLEMODE] == TABLE_COMPACT ? t[HEADERWORDS] : t[1 << width];
+}
+
+/* ========================================================================== *
+** Factored half-tables
+**
+** The rule is evaluated in two halves that overlap by 2 bits:
+**   low:  bits 0 .. LOW_HALF_BITS-1  -> result bits 0 .. LOW_RESULT_BITS-1
+**   high: bits HIGH_HALF_SHIFT .. width-1 -> result bits LOW_RESULT_BITS .. width-1
+**
+** A successor list for (row1, row2, row4) is the join of the low and high
+** groups that share the same 2-bit overlap value.  "Is the list non-empty?"
+** is a single bitwise AND of two 4-bit overlap masks.
+** ========================================================================== */
+#define LOW_HALF_BITS     ((width >> 1) + 1)
+#define LOW_RESULT_BITS   (width >> 1)
+#define HIGH_HALF_SHIFT   ((width >> 1) - 1)
+#define HIGH_HALF_BITS    (width - HIGH_HALF_SHIFT)
+#define HIGH_RESULT_BITS  (width - LOW_RESULT_BITS)
+#define LOW_RESULT_MASK   ((1 << LOW_RESULT_BITS) - 1)
+
+static uint8_t *lowHalfRows, *highHalfRows, *lowHalfMasks, *highHalfMasks;
+static uint16_t *lowHalfOffsets, *highHalfOffsets;
+#ifdef FACTORED_SORTED
+static uint32_t *pairTableRank;
+#endif
+#define LOW_OFFSETS_PER_PAIR  ((4 << LOW_RESULT_BITS) + 1)
+#define HIGH_OFFSETS_PER_PAIR ((4 << HIGH_RESULT_BITS) + 1)
+
+/* Pack the low-half and high-half pair indices of (row1, row2) into 32 bits. */
+static inline uint32_t factoredTableRef(int row1, int row2) {
+   const int lowMask = (1 << LOW_HALF_BITS) - 1;
+   uint32_t lowPair = ((uint32_t)(row1 & lowMask) << LOW_HALF_BITS) | (uint32_t)(row2 & lowMask);
+   uint32_t highPair = ((uint32_t)(row1 >> HIGH_HALF_SHIFT) << HIGH_HALF_BITS) | (uint32_t)(row2 >> HIGH_HALF_SHIFT);
+   return lowPair | (highPair << 16);
+}
+
+/* Return non-zero iff (row1, row2) has at least one row3 producing row4. */
+static inline int factoredHasRow(uint32_t ref, int row4) {
+   uint32_t lowPair = ref & 0xFFFF;
+   uint32_t highPair = ref >> 16;
+   return (lowHalfMasks[(lowPair << LOW_RESULT_BITS) | (uint32_t)(row4 & LOW_RESULT_MASK)]
+         & highHalfMasks[(highPair << HIGH_RESULT_BITS) | (uint32_t)(row4 >> LOW_RESULT_BITS)]) != 0;
+}
+
+/* Precompute mask base indices for a fixed (row1, row2) pair so they can be
+** hoisted out of an inner loop over candidate row4 values. */
+static inline void factoredBases(int row1, int row2, uint32_t *loBase, uint32_t *hiBase) {
+   const int lowMask = (1 << LOW_HALF_BITS) - 1;
+   uint32_t lowPair = ((uint32_t)(row1 & lowMask) << LOW_HALF_BITS) | (uint32_t)(row2 & lowMask);
+   uint32_t highPair = ((uint32_t)(row1 >> HIGH_HALF_SHIFT) << HIGH_HALF_BITS) | (uint32_t)(row2 >> HIGH_HALF_SHIFT);
+   *loBase = lowPair << LOW_RESULT_BITS;
+   *hiBase = highPair << HIGH_RESULT_BITS;
+}
+
+static inline int factoredHasRowBase(uint32_t loBase, uint32_t hiBase, int row4) {
+   return (lowHalfMasks[loBase | (uint32_t)(row4 & LOW_RESULT_MASK)]
+         & highHalfMasks[hiBase | (uint32_t)(row4 >> LOW_RESULT_BITS)]) != 0;
+}
+
+/* Join the low and high half-table buckets for (ref, row4) into buf[]. */
+static inline const uint16_t *factoredRows(uint32_t ref, int row4, int *n, uint16_t *buf) {
+   uint32_t lowPair = ref & 0xFFFF;
+   uint32_t highPair = ref >> 16;
+   const int row4Low = row4 & LOW_RESULT_MASK;
+   const int row4High = row4 >> LOW_RESULT_BITS;
+   int overlapMask = lowHalfMasks[(lowPair << LOW_RESULT_BITS) | row4Low]
+                   & highHalfMasks[(highPair << HIGH_RESULT_BITS) | row4High];
+   int count = 0;
+   if (overlapMask) {
+      const uint16_t *lowOffsets = lowHalfOffsets + (size_t)lowPair * LOW_OFFSETS_PER_PAIR + (row4Low << 2);
+      const uint16_t *highOffsets = highHalfOffsets + (size_t)highPair * HIGH_OFFSETS_PER_PAIR + (row4High << 2);
+      const uint8_t *lowRows = lowHalfRows + ((size_t)lowPair << LOW_HALF_BITS);
+      const uint8_t *highRows = highHalfRows + ((size_t)highPair << HIGH_HALF_BITS);
+      const int shift = HIGH_HALF_SHIFT;
+      for (int overlap = 0; overlap < 4; overlap++) {
+         if (!((overlapMask >> overlap) & 1)) continue;
+         for (int i = lowOffsets[overlap]; i < lowOffsets[overlap + 1]; i++) {
+            const int lowRow = lowRows[i];
+            for (int j = highOffsets[overlap]; j < highOffsets[overlap + 1]; j++)
+               buf[count++] = (uint16_t)(lowRow | (highRows[j] << shift));
+         }
+      }
+#ifdef FACTORED_SORTED
+      for (int i = 1; i < count; i++) {
+         uint16_t x = buf[i]; uint32_t rankX = pairTableRank[x]; int j = i - 1;
+         while (j >= 0 && pairTableRank[buf[j]] > rankX) { buf[j + 1] = buf[j]; j--; }
+         buf[j + 1] = x;
+      }
+#endif
+   }
+   *n = count;
+   return buf;
 }
 
 uint16_t *makeRow(int row1, int row2);
@@ -639,14 +736,30 @@ uint16_t *getoffset2(int row1, int row2) {
 **    XXXX                                                         **
 **                                                                 **
 \* as well as the number (n) of such rows.                         */
-void getoffsetcount(int row1, int row2, int row3, const uint16_t** p, int *n) {
+void getoffsetcount(int row1, int row2, int row3, const uint16_t** p, int *n, uint16_t *buf) {
+   if (params[P_TABLEMODE] == TABLE_FACTORED)
+      *p = factoredRows(factoredTableRef(row1, row2), row3, n, buf);
+   else
+      *p = getSubtableSlice(getoffset2(row1, row2), row3, n);
+}
+
+/* Same as getoffsetcount(), and also returns a unique 64-bit identity for the
+** list (used as a lookahead cache key).  Must only be used as a key when *n > 0. */
+void getoffsetcountWithId(int row1, int row2, int row3, const uint16_t** p, int *n, uint16_t *buf, uint64_t *id) {
+   if (params[P_TABLEMODE] == TABLE_FACTORED) {
+      uint32_t t = factoredTableRef(row1, row2);
+      *id = (((uint64_t)t << 16) | (uint64_t)row3) + 1;   /* non-zero, unique per list */
+      *p = factoredRows(t, row3, n, buf);
+      return;
+   }
    *p = getSubtableSlice(getoffset2(row1, row2), row3, n);
+   *id = (uint64_t)(uintptr_t)(*p);
 }
 
 /* Like getoffsetcount(), but only gives the number of rows.  Currently unused. */
 int getcount(int row1, int row2, int row3) {
    uint16_t *subTable = getoffset2(row1, row2);
-   if (params[P_TABLEMODE] == TABLE_ORIGINAL)
+   if (params[P_TABLEMODE] == TABLE_BASIC)
       return subTable[row3 + 1] - subTable[row3];
    int start;
    return tabFind(subTable, row3, &start);
@@ -675,23 +788,101 @@ void makeFlip(void) {
 	}
 }
 
+typedef uintptr_t TableRef;
+int useFactoredInner = 0;   /* per-pair cone mode: test innermost cone with factored half-masks */
+
+/* Build one half-table: for every (row1 half, row2 half), group valid row3
+** halves by (row4 half, 2-bit overlap). */
+static void buildHalfTable(int isHigh, int halfBits, int resultBits,
+                           uint8_t **rowsOut, uint16_t **offsetsOut, uint8_t **masksOut) {
+   const long long numPairs = 1LL << (2 * halfBits);
+   const int offsetsPerPair = (4 << resultBits) + 1;
+   const long long tableBytes = (numPairs << halfBits)
+      + numPairs * offsetsPerPair * (long long)sizeof(uint16_t)
+      + (numPairs << resultBits);
+   memusage += tableBytes;
+   if (params[P_MEMLIMIT] >= 0 && memusage > memlimit) {
+      printf("Aborting due to excessive memory usage\n");
+      exit(1);
+   }
+   *rowsOut = (uint8_t*)malloc((size_t)(numPairs << halfBits));
+   *offsetsOut = (uint16_t*)malloc((size_t)numPairs * offsetsPerPair * sizeof(uint16_t));
+   *masksOut = (uint8_t*)calloc((size_t)(numPairs << resultBits), 1);
+   if (!*rowsOut || !*offsetsOut || !*masksOut) {
+      printError("Unable to allocate factored tables");
+      exit(1);
+   }
+   int *result = (int*)malloc(sizeof(int) << halfBits);
+   int *groupCount = (int*)malloc(sizeof(int) * (4 << resultBits));
+   const int halfMask = (1 << halfBits) - 1;
+   for (long long pair = 0; pair < numPairs; pair++) {
+      const int r1 = (int)(pair >> halfBits);
+      const int r2 = (int)(pair & halfMask);
+      memset(groupCount, 0, sizeof(int) * (4 << resultBits));
+      for (int r3 = 0; r3 <= halfMask; r3++) {
+         int r4;
+         if (!isHigh) r4 = evolveRowLow(r1, r2, r3, LOW_RESULT_BITS);
+         else {
+            r4 = evolveRowHigh(r1 << HIGH_HALF_SHIFT, r2 << HIGH_HALF_SHIFT, r3 << HIGH_HALF_SHIFT, HIGH_RESULT_BITS);
+            if (r4 >= 0) r4 >>= LOW_RESULT_BITS;
+         }
+         result[r3] = r4;
+         if (r4 >= 0) groupCount[(r4 << 2) | (isHigh ? (r3 & 3) : (r3 >> HIGH_HALF_SHIFT))]++;
+      }
+      uint16_t *pairOffsets = *offsetsOut + (size_t)pair * offsetsPerPair;
+      int pos = 0;
+      for (int k = 0; k < (4 << resultBits); k++) {
+         pairOffsets[k] = (uint16_t)pos;
+         pos += groupCount[k];
+         groupCount[k] = pairOffsets[k];
+      }
+      pairOffsets[4 << resultBits] = (uint16_t)pos;
+      uint8_t *pairRows = *rowsOut + ((size_t)pair << halfBits);
+      uint8_t *pairMasks = *masksOut + ((size_t)pair << resultBits);
+      for (int r3 = 0; r3 <= halfMask; r3++) {
+         int r4 = result[r3];
+         if (r4 < 0) continue;
+         int overlap = isHigh ? (r3 & 3) : (r3 >> HIGH_HALF_SHIFT);
+         pairRows[groupCount[(r4 << 2) | overlap]++] = (uint8_t)r3;
+         pairMasks[r4] |= (uint8_t)(1 << overlap);
+      }
+   }
+   free(result);
+   free(groupCount);
+}
+
+static void buildFactoredTables(void) {
+   buildHalfTable(0, LOW_HALF_BITS, LOW_RESULT_BITS,
+                  &lowHalfRows, &lowHalfOffsets, &lowHalfMasks);
+   buildHalfTable(1, HIGH_HALF_BITS, HIGH_RESULT_BITS,
+                  &highHalfRows, &highHalfOffsets, &highHalfMasks);
+#ifdef FACTORED_SORTED
+   pairTableRank = (uint32_t*)malloc(sizeof(uint32_t) << width);
+   for (int i = 0; i < 1 << width; i++) pairTableRank[valorder[i]] = (uint32_t)i;
+#endif
+}
+
 void makeTables(void) {
    flip = (row*)malloc(sizeof(*flip)<<width);
    makeFlip();
    causesBirth = (uint8_t*)calloc(1LL<<width, sizeof(*causesBirth));
-   gInd3 = (_Atomic(uint16_t*) *)calloc(1LL<<(width*2), sizeof(*gInd3));
-   rowHashCap = 1024;
-   rowHash = (int *)calloc(rowHashCap, sizeof(*rowHash));
-   rowHashCount = 0;
+   if (params[P_TABLEMODE] != TABLE_FACTORED) {
+      gInd3 = (_Atomic(uint16_t*) *)calloc(1LL<<(width*2), sizeof(*gInd3));
+      rowHashCap = 1024;
+      rowHash = (int *)calloc(rowHashCap, sizeof(*rowHash));
+      rowHashCount = 0;
+      memusage += (sizeof(*gInd3) << (width*2)) + rowHashCap * sizeof(*rowHash);
+   }
    gcount = (uint32_t *)calloc(1LL << width, sizeof(*gcount));
-   memusage += (sizeof(*gInd3) << (width*2)) + rowHashCap * sizeof(*rowHash);
    
    for (uint32_t j = 0; j < 1LLU << width; ++j)
       causesBirth[j] = (evolveRow(j,0,0) ? 1 : 0);
    for (uint32_t j = 0; j < 1LLU << width; ++j)
       gcount[j] = 0;
-   gWorkConcat = (int *)calloc((4LL*params[P_NUMTHREADS])<<width, sizeof(int));
-   tableBuf = (uint16_t *)calloc((long long)params[P_NUMTHREADS] * ((2LL<<width) + MASKWORDS + PREWORDS + 8), sizeof(uint16_t));
+   if (params[P_TABLEMODE] != TABLE_FACTORED) {
+      gWorkConcat = (int *)calloc((4LL*params[P_NUMTHREADS])<<width, sizeof(int));
+      tableBuf = (uint16_t *)calloc((long long)params[P_NUMTHREADS] * ((2LL<<width) + MASKWORDS + PREWORDS + 8), sizeof(uint16_t));
+   }
    if (params[P_REORDER] == 1)
       genStatCounts();
    if (params[P_REORDER] == 2)   /* this option currently cannot be set at runtime */
@@ -703,8 +894,11 @@ void makeTables(void) {
       valorder[i] = (uint16_t) ((1<<width)-1-i);
    if (params[P_REORDER] != 0)
       sortRows(valorder, 1<<width);
-   for (int row2=0; row2<1<<width; row2++)
-      makeRow(0, row2);
+   if (params[P_TABLEMODE] == TABLE_FACTORED || useFactoredInner || params[P_LOOKAHEAD] == LA_SPLIT)
+      buildFactoredTables();
+   if (params[P_TABLEMODE] != TABLE_FACTORED)
+      for (int row2=0; row2<1<<width; row2++)
+         makeRow(0, row2);
 }
 
 uint16_t *bbuf;
@@ -1922,22 +2116,22 @@ void doCompact(void) {
 /* ================= */
 
 #ifndef NOCACHE
-int getCacheKey(const uint16_t *p1, const uint16_t *p2, const uint16_t *p3, int abn) {
+int getCacheKey(uint64_t id1, uint64_t id2, uint64_t id3, int abn) {
 #ifndef QSIMPLE
    if (params[P_CACHEMEM] == 0) return 0;
 #endif
-   unsigned long long h = (unsigned long long)p1 +
-      17 * (unsigned long long)p2 + 257 * (unsigned long long)p3 +
+   unsigned long long h = (unsigned long long)id1 +
+      17 * (unsigned long long)id2 + 257 * (unsigned long long)id3 +
       513ULL * (unsigned)abn;
    h ^= h >> 16;
    h = h + (h >> 15);
    h &= (cachesize-1);
    cacheentry *ce = &(cache[omp_get_thread_num()][h]);
-   if (ce->p1 == p1 && ce->p2 == p2 && ce->p3 == p3 && ce->abn == abn)
+   if (ce->id1 == id1 && ce->id2 == id2 && ce->id3 == id3 && ce->abn == abn)
       return -2 + ce->r;
-   ce->p1 = p1;
-   ce->p2 = p2;
-   ce->p3 = p3;
+   ce->id1 = id1;
+   ce->id2 = id2;
+   ce->id3 = id3;
    ce->abn = abn;
    return (int) h;
 }
@@ -2152,9 +2346,9 @@ void printHelp(void) {
           "                                enable/disable early exit during deepening step\n"
           "                                when threads become idle (default: enabled)\n");
 #endif
-   printf("      --table-mode <(original|compact|auto)>\n"
+   printf("      --table-mode <(basic|compact|factored|auto)>\n"
           "                                set lookup table format (default: auto)\n");
-   printf("      --lookahead <(original|context|auto)>\n"
+   printf("      --lookahead <(basic|context|split|auto)>\n"
           "                                set lookahead method (default: auto)\n");
    printf("\n");
    printf("Memory options:\n");
@@ -2254,8 +2448,16 @@ void echoParams(void) {
 #endif
    if (params[P_MINEXTENSION]) printf("Save depth-first extensions of length at least %d\n",params[P_MINEXTENSION]);
    if (params[P_LONGEST] == 0) printf("Printing of longest partial result disabled\n");
-   printf("Lookup table format: %s\n", params[P_TABLEMODE] == TABLE_COMPACT ? "compact" : "original");
-   printf("Lookahead method: %s\n", params[P_LOOKAHEAD] == LA_CONTEXT ? "context" : "original");
+   printf("Lookup table format: %s\n",
+          params[P_TABLEMODE] == TABLE_FACTORED ? "factored" :
+          (params[P_TABLEMODE] == TABLE_COMPACT ? "compact" : "basic"));
+   printf("Lookahead method: %s\n",
+          params[P_LOOKAHEAD] == LA_SPLIT ? "split" :
+          (params[P_LOOKAHEAD] == LA_CONTEXT ? "context" : "basic"));
+   if (params[P_LOOKAHEAD] == LA_SPLIT)
+      printf("Split lookahead cache: per-thread (2^16 entries per half)\n");
+   if (params[P_TABLEMODE] != TABLE_FACTORED && params[P_LOOKAHEAD] == LA_CONTEXT)
+      printf("Per-pair inner cone: %s\n", useFactoredInner ? "factored half-masks" : "per-pair mask");
    printf("\n");
 }
 
@@ -3248,10 +3450,12 @@ void parseOptions(int argc, char *argv[]) {
          case 267:   /* --table-mode */
             tableModeFlag = 1;
             switch(optArg[0]) {
-               case 'o': case 'O':
-                  params[P_TABLEMODE] = TABLE_ORIGINAL; break;
+               case 'b': case 'B':
+                  params[P_TABLEMODE] = TABLE_BASIC; break;
                case 'c': case 'C':
                   params[P_TABLEMODE] = TABLE_COMPACT; break;
+               case 'f': case 'F':
+                  params[P_TABLEMODE] = TABLE_FACTORED; break;
                case 'a': case 'A':
                   params[P_TABLEMODE] = TABLE_AUTO; break;
                default:
@@ -3261,10 +3465,12 @@ void parseOptions(int argc, char *argv[]) {
             break;
          case 268:   /* --lookahead */
             switch(optArg[0]) {
-               case 'o': case 'O':
-                  params[P_LOOKAHEAD] = LA_ORIGINAL; break;
+               case 'b': case 'B':
+                  params[P_LOOKAHEAD] = LA_BASIC; break;
                case 'c': case 'C':
                   params[P_LOOKAHEAD] = LA_CONTEXT; break;
+               case 's': case 'S':
+                  params[P_LOOKAHEAD] = LA_SPLIT; break;
                case 'a': case 'A':
                   params[P_LOOKAHEAD] = LA_AUTO; break;
                default:
@@ -3298,19 +3504,41 @@ void searchSetup(void) {
       else params[P_CACHEMEM] = 0;
    }
    
-   if (params[P_TABLEMODE] == TABLE_AUTO)
-      params[P_TABLEMODE] = (params[P_WIDTH] < TABLE_AUTO_WIDTH) ? TABLE_ORIGINAL : TABLE_COMPACT;
+   if (params[P_TABLEMODE] == TABLE_AUTO) {
+      if (params[P_WIDTH] < TABLE_COMPACT_AUTO_WIDTH)
+         params[P_TABLEMODE] = TABLE_BASIC;
+      else if (params[P_WIDTH] < TABLE_FACTORED_AUTO_WIDTH)
+         params[P_TABLEMODE] = TABLE_COMPACT;
+      else
+         params[P_TABLEMODE] = TABLE_FACTORED;
+   }
+   if (params[P_TABLEMODE] == TABLE_FACTORED && params[P_WIDTH] < 4) {
+      fprintf(stderr, "Warning: factored tables need width >= 4; using compact tables.\n");
+      params[P_TABLEMODE] = TABLE_COMPACT;
+   }
+   /* From width 10, per-pair tables (gInd3) grow large enough to cause frequent
+   ** cache misses on the innermost table33 check in lookAheadWithContext().
+   ** Using the tiny factored half-masks for that check gives the same result
+   ** while staying in CPU cache. */
+   useFactoredInner = (params[P_WIDTH] >= 10) ? 1 : 0;
 
    if (params[P_LOOKAHEAD] == LA_AUTO) {
 #if !defined(NOCACHE) && defined(QSIMPLE)
-      params[P_LOOKAHEAD] = LA_ORIGINAL;
+      params[P_LOOKAHEAD] = LA_BASIC;
 #elif !defined(NOCACHE)
-      params[P_LOOKAHEAD] = (params[P_CACHEMEM] != 0) ? LA_ORIGINAL : LA_CONTEXT;
+      if (params[P_CACHEMEM] != 0)
+         params[P_LOOKAHEAD] = LA_BASIC;
+      else
+         params[P_LOOKAHEAD] = (params[P_WIDTH] >= SPLIT_AUTO_WIDTH) ? LA_SPLIT : LA_CONTEXT;
 #elif defined(QSIMPLE) && 3*OFFSET == PERIOD
-      params[P_LOOKAHEAD] = LA_ORIGINAL;
+      params[P_LOOKAHEAD] = LA_BASIC;
 #else
-      params[P_LOOKAHEAD] = LA_CONTEXT;
+      params[P_LOOKAHEAD] = (params[P_WIDTH] >= SPLIT_AUTO_WIDTH) ? LA_SPLIT : LA_CONTEXT;
 #endif
+   }
+   if (params[P_LOOKAHEAD] == LA_SPLIT && params[P_WIDTH] < 4) {
+      fprintf(stderr, "Warning: split lookahead needs width >= 4; using context lookahead.\n");
+      params[P_LOOKAHEAD] = LA_CONTEXT;
    }
    
    checkParams();  /* Exit if parameters are invalid */
